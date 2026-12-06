@@ -99,14 +99,9 @@ private drafts and propose. Never review in this thread.
 
 ## On a review line (review-requested, re-review)
 
-1. **Claim**:
-   ```
+1. ```
    python3 "<plugin-root>/scripts/watch_review.py" start -C <repo> N --head FULL_SHA --claim TOKEN
    ```
-   If `start` refuses, skip without releasing. `start` spends 1 of 3 attempts
-   and starts a 30m lease (Monitor extends active ones up to 2h; use `renew`
-   if longer). If `renew` refuses, stop immediately with no mutations/record/release.
-
    If it refuses, skip the line; exit 5 means queue it. `start` spends one of
    three attempts and begins a lease the running monitor keeps alive for up to
    eight hours; `renew` with the same arguments extends it. A refused renew
@@ -127,18 +122,10 @@ private drafts and propose. Never review in this thread.
 4. At its turn, show and ask per `submit.md`, and apply the answer.
 5. Then record the reviewer's stage report at the SHA actually reviewed,
    never after failed replies or staging:
-
-3. **Record**: only after complete coverage (or a staged `seriously-problematic`
-   blocking finding) and all intended actions succeed at that exact SHA:
    ```
    python3 "<plugin-root>/scripts/watch_review.py" record -C <repo> N \
      --head FULL_SHA --result /absolute/path/stage-result.json --claim TOKEN
    ```
-   Carried findings in the review body already count as covered. If
-   `complete: false` (omitted findings), restage or record only with an explicit
-   reason in `--acknowledge-omitted "<reason>"` (never uninspected).
-   `ready-to-merge` carries silently across base merges with an unchanged diff.
-
    A recorded ready-to-merge is carried silently to a later head with the
    same PR diff (a merge from the base), unless approval freshness emits
    `re-approve`.

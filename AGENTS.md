@@ -25,7 +25,7 @@ The repo root *is* the plugin. Six manifests sit side by side over one tree:
 
 | Path | Role |
 |---|---|
-| `rules/preferences.md` | The always-loaded policy. Cursor reads it raw as an always-apply rule, so the routing region's shipped default is written for Cursor, and its sessionStart hook adds the live render; OpenCode reads a copy the installer renders, current only until the next upgrade or routing change (`--check` flags it); every other harness renders it live through `scripts/emit_payload.py` or a native hook, replacing that region. The Claude render also drops `payload.CLAUDE_DROP`, lines Claude Code's own Agent guidance already covers. |
+| `rules/preferences.md` | The always-loaded policy. Cursor reads it raw as an always-apply rule, so the routing region's shipped default is written for Cursor (no hooks or installed agent copies); OpenCode reads a copy the installer renders, current only until the next upgrade or routing change (`--check` flags it); every other harness renders it live through `scripts/emit_payload.py` or a native hook, replacing that region. |
 | `skills/` | Portable skills. `skills-claude/` holds the two Claude-only ones. `reference/` subdirectories hold deferred procedure text. |
 | `agents/` | Claude Code agent profiles (`leo-cheap`, `leo-standard`, `leo-premium`, `leo-reviewer`, and the read-only review lens `leo-lens`, whose tier comes from `model` within the parent ceiling). Retired `leo-runner`/`leo-executor`/`leo-parent` have no profiles; routing code maps `leo-runner`/`leo-executor` to cheap/standard and `leo-parent` to parent. |
 | `payload/` | Codex agent TOMLs, the bundled price catalog, legacy-copy hashes. |
@@ -61,9 +61,8 @@ python3 scripts/measure_context.py --check
   `modules` entry, or the guard's Claude correction path changes.
 - `check.py` is the structural gate (version agreement, manifest paths, skill
   frontmatter, invocation split, plugin-root references, installer
-  idempotency, marker safety, determinism, identifying strings, and 10: the
-  Claude render differs from the raw policy only by `CLAUDE_DROP`, each entry
-  matching once; 11: every script parses at Python 3.9 grammar; 12: every
+  idempotency, marker safety, determinism, identifying strings; 11: every
+  script parses at Python 3.9 grammar; 12: every
   documented `python3 "<plugin-root>/scripts/X.py"` line in a skill parses
   against `X.build_parser()`; 13: no em dash in shipped prompt text, docs or
   script strings). Read its numbered comments before adding a new kind of

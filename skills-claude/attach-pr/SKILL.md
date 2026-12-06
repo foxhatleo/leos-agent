@@ -103,13 +103,6 @@ re-run with that branch).
 | Branch name | `abc-456`, `fix/ABC-789-foo` | existence check (local + origin), then `gh pr list --head`, keeping PRs whose head is this repo or the branch's push-remote owner |
 | Ticket id | `DOCS-1234`, `OPT-42` | matches the id against branch names and PR titles, with the same owner filter |
 
-- **`status: "error"`**: report `message` verbatim and stop (never create a PR or
-  push).
-- **`status: "ambiguous"`**: ask with `AskUserQuestion` (label `#<number> <title>`,
-  state and branch in description), then re-run step 1 with the chosen PR number.
-- **`status: "ok"` with `warning`** (foreign fork): show warning and ask
-  `AskUserQuestion` (*Attach anyway* / *Cancel*) before step 3.
-
 Ticket support is deliberately **tracker-agnostic**, it calls no Linear, Jira, or MCP tool.
 It matches the `ABC-123` shape against branch names and PR text, which works for any project
 whose branches or PR titles carry the ticket id. An identifier that is *both* ticket-shaped

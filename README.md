@@ -191,12 +191,6 @@ an always-apply rule and discovers portable skills directly without hooks or
 installed agent copies. If an earlier release wrote `leos-agent-routing.mdc` or
 `~/.cursor/agents/leo-*.md`, `leo-install.py cursor` removes unchanged copies.
 
-The plugin's hooks run `scripts/cursor_hook.py` through `$CURSOR_PLUGIN_ROOT`,
-since Cursor runs `subagentStop` from the workspace root. `sessionStart` adds
-the live rendered policy beside the always-apply rule, `subagentStart` checks
-the model ceiling, `subagentStop` re-prompts a worker missing its contract
-lines once, and `preCompact` shows a handoff reminder. Every hook fails open.
-
 ### OpenCode
 
 A stable checkout avoids versioned package-cache paths:

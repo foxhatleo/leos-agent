@@ -235,11 +235,6 @@ Before staging a `blocking` finding or a seriously-problematic verdict, also
 follow `reference/validation.md`. Then, if `ghreview.py learnings -R
 OWNER/REPO list` prints entries, apply them as `reference/learnings.md` says.
 
-Cap new inline comments at 15 (note overflow). Keep comments to 1–2 direct
-sentences (failure, trigger, non-obvious fix; `nit:` for style; no filler).
-Anchor to the exact verified `line` and `side` (`LEFT` old, `RIGHT` new);
-multi-line ranges must lie inside one hunk.
-
 **Low confidence.** When confidence stays low after reading (frontend
 rendering and interaction especially, or a build or migration step) and
 running something would settle it, propose it under `Exercise:` in the report:
@@ -248,9 +243,10 @@ it. Never run it yourself, and never propose one for a fork
 (`cross_repository` true or null in `add`'s output). Meanwhile stage the
 finding at the severity the code supports, or as a question.
 
-**Writing.** Everything posted reads like a person wrote it: human, succinct,
-targeted. One to three short sentences per idea: what fails, when, and a fix
-when non-obvious. Plain casual words, no em dashes (`ghreview.py` refuses
+**Writing.** Cap new inline comments at 15 (note overflow). Everything posted
+reads like a person wrote it: human, succinct, targeted. One to three short
+sentences per idea: what fails, when, and a fix when non-obvious. Plain casual
+words, no em dashes (`ghreview.py` refuses
 them), no run-ons, no praise, greetings, emoji, headings or boilerplate.
 Genuine questions are fine. Prefix a nit with `nit:`. Use a small table when
 it helps, such as several related inputs and what each returns. Anchor to the
