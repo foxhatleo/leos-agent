@@ -36,20 +36,23 @@ from test_ghreview import FakeGitHub, text_file  # noqa: E402
 
 FAKE_CLI = r'''#!%(python)s
 import json, os, sys, time
+from pathlib import Path
 name = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
+cfg_path = Path(%(cfg_path)r)
+cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
 prompt = sys.stdin.read() if (args[:1] == ["exec"] or "-p" in args) else ""
-with open(os.environ["FAKE_PEER_LOG"], "a") as fh:
+with open(%(log_path)r, "a") as fh:
     fh.write(json.dumps({"cli": name, "args": args, "stdin": prompt, "cwd": os.getcwd(),
-                         "cwd_entries": os.listdir(".")}) + "\n")
-ok = os.environ.get("FAKE_PEER_AUTH", "1") == "1"
-reply = os.environ.get("FAKE_PEER_REPLY", '{"status": "done", "findings": [], "gaps": []}')
-model = os.environ.get("FAKE_PEER_MODEL", "gpt-x" if name == "codex" else "claude-x")
+                         "cwd_entries": os.listdir("."), "env": dict(os.environ)}) + "\n")
+ok = cfg.get("FAKE_PEER_AUTH", "1") == "1"
+reply = cfg.get("FAKE_PEER_REPLY", '{"status": "done", "findings": [], "gaps": []}')
+model = cfg.get("FAKE_PEER_MODEL", "gpt-x" if name == "codex" else "claude-x")
 if name == "codex" and args[:2] == ["login", "status"]:
     sys.stderr.write("Logged in using ChatGPT\n" if ok else "Not logged in\n")
     sys.exit(0 if ok else 1)
 if name == "codex" and args[:1] == ["exec"]:
-    time.sleep(float(os.environ.get("FAKE_PEER_SLEEP", "0")))
+    time.sleep(float(cfg.get("FAKE_PEER_SLEEP", "0")))
     sys.stderr.write("OpenAI Codex v0.0.0\n--------\nworkdir: %%s\nmodel: %%s\nprovider: openai\n"
                      "approval: never\nsandbox: read-only\n--------\nuser\n%%s\n" %% (os.getcwd(), model, prompt[:40]))
     with open(args[args.index("-o") + 1], "w") as fh:
@@ -60,7 +63,7 @@ if name == "claude" and args[:2] == ["auth", "status"]:
     print(json.dumps({"loggedIn": ok, "authMethod": "claude.ai" if ok else "none", "apiProvider": "firstParty"}))
     sys.exit(0 if ok else 1)
 if name == "claude" and "-p" in args:
-    time.sleep(float(os.environ.get("FAKE_PEER_SLEEP", "0")))
+    time.sleep(float(cfg.get("FAKE_PEER_SLEEP", "0")))
     print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": reply,
                       "total_cost_usd": 0.12, "modelUsage": {model: {"inputTokens": 10, "outputTokens": 99}}}))
     sys.exit(0)
@@ -94,16 +97,24 @@ class PeerCase(unittest.TestCase):
     def install(self, *names):
         for name in names:
             path = self.bin / name
-            path.write_text(FAKE_CLI % {"python": sys.executable})
+            path.write_text(FAKE_CLI % {"python": sys.executable,
+                                        "cfg_path": str(self.tmp / "fake_cfg.json"),
+                                        "log_path": str(self.log)})
             path.chmod(0o755)
 
     def env(self, host, **extra):
-        env = {"PATH": str(self.bin), "HOME": os.environ["HOME"], "FAKE_PEER_LOG": str(self.log)}
+        env = {"PATH": str(self.bin), "HOME": os.environ["HOME"]}
         if host == "claude":
             env["CLAUDECODE"] = "1"
         elif host == "codex":
             env["CODEX_THREAD_ID"] = "thread"
-        env.update(extra)
+        fake_cfg = {}
+        for k, v in extra.items():
+            if k.startswith("FAKE_PEER_"):
+                fake_cfg[k] = v
+            else:
+                env[k] = v
+        (self.tmp / "fake_cfg.json").write_text(json.dumps(fake_cfg))
         return env
 
     def which(self, name):
@@ -347,6 +358,161 @@ class TestDetect(PeerCase):
                          ("ready", "codex", "claude"))
         self.assertIn("escalation", decision["note"])
         self.assertEqual([c["args"] for c in self.calls()], [["login", "status"]])
+
+
+class TestSecurityHardening(PeerCase):
+    def scratch_dir(self):
+        d = Path(os.environ["LEOS_AGENT_LOCAL_PATH"]) / "reviews" / "scratch"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def test_context_accepts_regular_file_in_scratch_and_strips_unsafe_chars(self):
+        self.install("codex")
+        ctx = self.scratch_dir() / "req.txt"
+        ctx.write_text("line1\x1b[31m\u202e\x00\nline2\t" + ("a" * 9000))
+        artifact, _ = self.run_peer("claude", context=str(ctx))
+        self.assertEqual(artifact["status"], "done")
+        stdin = next(c for c in self.calls() if c["args"][:1] == ["exec"])["stdin"]
+        self.assertIn("line1\nline2\t", stdin)
+        self.assertNotIn("\x1b", stdin)
+        self.assertNotIn("\u202e", stdin)
+        self.assertNotIn("\x00", stdin)
+
+    def test_context_refuses_files_and_symlinks_outside_scratch(self):
+        self.install("codex")
+        outside = self.tmp / "secret.txt"
+        outside.write_text("secret")
+        with self.assertRaisesRegex(ValueError, "scratch"):
+            self.run_peer("claude", context=str(outside))
+        symlink = self.scratch_dir() / "link.txt"
+        symlink.symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, "scratch"):
+            self.run_peer("claude", context=str(symlink))
+        with self.assertRaisesRegex(ValueError, "scratch"):
+            self.run_peer("claude", context=str(self.scratch_dir()))
+
+    def test_private_and_internal_repos_fail_closed_unless_owner_allowed(self):
+        self.install("codex")
+        for vis in ("private", "internal", "unexpected", None):
+            self.github.visibility = vis
+            artifact, _ = self.run_peer("claude")
+            self.assertEqual(artifact["status"], "skipped", vis)
+            self.assertIn("allowed_owners", artifact["reason"])
+        # API error during visibility check also fails closed
+        self.github.visibility = "public"
+        self.github.failures.append((lambda args: args == ["api", "repos/Owner/Repo"], "HTTP 403\n"))
+        artifact, _ = self.run_peer("claude")
+        self.assertEqual(artifact["status"], "skipped")
+        # Owner in allowed_owners (case-insensitive) permits private repo
+        from state import atomic_write, state_file
+        self.github.visibility = "private"
+        atomic_write(state_file("review-peer"), {"enabled": True, "allowed_owners": ["OWNER"]})
+        artifact, _ = self.run_peer("claude", user_enabled=False)
+        self.assertEqual(artifact["status"], "done")
+
+    def test_config_refuses_allowed_owners_and_invalid_budget_or_timeout(self):
+        from state import atomic_write, state_file
+        atomic_write(state_file("review-peer"), {"allowed_owners": ["keep-me"]})
+        for argv in (["config", "--allowed-owners", "evil"],
+                     ["config", "--max-budget-usd", "0"],
+                     ["config", "--max-budget-usd", "-1"],
+                     ["config", "--max-budget-usd", "nan"],
+                     ["config", "--max-budget-usd", "inf"],
+                     ["config", "--timeout", "0"],
+                     ["config", "--timeout", "-5"]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                peer.main(argv)
+            self.assertEqual(ctx.exception.code, 2, argv)
+        with contextlib.redirect_stdout(io.StringIO()):
+            peer.main(["config", "--enable"])
+        self.assertEqual(peer.load_settings()["allowed_owners"], ["keep-me"])
+        # Hand-edited bool timeout/budget in settings is also rejected on run
+        self.install("codex")
+        atomic_write(state_file("review-peer"), {"timeout": True})
+        with self.assertRaisesRegex(ValueError, "timeout"):
+            self.run_peer("claude")
+
+    def test_diff_and_peer_output_strip_control_bidi_and_ansi_chars(self):
+        self.install("codex")
+        self.github.files = [text_file("src/\x1b[31ma\u202e.py", "@@ -1 +1,2 @@\n ctx\n+\x1b[2Jbad\u202e")]
+        reply = json.dumps({
+            "status": "done",
+            "gaps": ["gap\x1b[31m\u202e\nnext"],
+            "findings": [
+                {"path": "src/\x1b[31ma\u202e.py", "line": 2, "severity": "major",
+                 "note": "fail\x1b[31m\u202e\x00here", "fix": "fix\x1b[0m\u2066it"},
+                {"path": "src/\x1b[31ma\u202e.py", "line": 2, "note": "\x1b[31m\u202e"},
+            ],
+        })
+        artifact, _ = self.run_peer("claude", FAKE_PEER_REPLY=reply)
+        stdin = next(c for c in self.calls() if c["args"][:1] == ["exec"])["stdin"]
+        self.assertNotIn("\x1b", stdin)
+        self.assertNotIn("\u202e", stdin)
+        self.assertEqual(len(artifact["findings"]), 1)
+        self.assertEqual(artifact["findings"][0]["note"], "failhere")
+        self.assertEqual(artifact["findings"][0]["fix"], "fixit")
+        self.assertEqual(artifact["gaps"], ["gap next"])
+        self.assertEqual(artifact["dropped"], 1)
+
+    def test_codex_exec_receives_minimal_sanitized_env(self):
+        self.install("codex")
+        artifact, _ = self.run_peer(
+            "claude",
+            CODEX_HOME="/tmp/codex",
+            OPENAI_API_KEY="sk-openai",
+            LANG="en_US.UTF-8",
+            LC_ALL="C.UTF-8",
+            GH_TOKEN="ghp_secret",
+            GITHUB_TOKEN="ghs_secret",
+            AWS_SECRET_ACCESS_KEY="aws_secret",
+            ANTHROPIC_API_KEY="sk-ant",
+        )
+        self.assertEqual(artifact["status"], "done")
+        child_env = next(c for c in self.calls() if c["args"][:1] == ["exec"])["env"]
+        for kept in ("PATH", "HOME", "CODEX_HOME", "OPENAI_API_KEY", "LANG", "LC_ALL"):
+            self.assertIn(kept, child_env)
+        for stripped in ("GH_TOKEN", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "ANTHROPIC_API_KEY"):
+            self.assertNotIn(stripped, child_env)
+
+    def test_bare_relative_out_filename_does_not_crash(self):
+        self.install("codex")
+        old_cwd = os.getcwd()
+        os.chdir(str(self.tmp))
+        try:
+            args = types.SimpleNamespace(repo="owner/repo", pr=1, commit=SHA, out="bare-peer.json",
+                                         target=None, context=None, user_enabled=True)
+            with self.assertRaises(ValueError):
+                peer.cmd_run(args, env=self.env("claude"), which=self.which)
+            self.assertFalse((self.tmp / "bare-peer.json").exists())
+        finally:
+            os.chdir(old_cwd)
+
+    def test_malformed_peer_findings_and_gaps_do_not_crash(self):
+        findings, gaps, dropped = peer.clean_findings({
+            "findings": [{"path": ["not-a-str"], "line": 1, "note": "bad"}, "str-item"],
+            "gaps": 123,
+        }, {"a.py"})
+        self.assertEqual((findings, gaps, dropped), ([], [], 2))
+        findings2, gaps2, dropped2 = peer.clean_findings({"findings": 42, "gaps": [None, "ok"]}, {"a.py"})
+        self.assertEqual((findings2, gaps2, dropped2), ([], ["ok"], 0))
+
+    def test_claude_peer_env_keeps_oauth_bedrock_vertex_and_proxy_vars(self):
+        child = peer.peer_env({
+            "PATH": "/usr/bin",
+            "CLAUDE_CODE_OAUTH_TOKEN": "tok",
+            "CLAUDE_CODE_USE_BEDROCK": "1",
+            "AWS_REGION": "us-west-2",
+            "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/creds.json",
+            "XDG_CONFIG_HOME": "/tmp/xdg",
+            "ALL_PROXY": "socks5://127.0.0.1:1080",
+            "OPENAI_API_KEY": "sk-openai",
+            "GH_TOKEN": "ghp_secret",
+        }, "claude")
+        for kept in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "AWS_REGION",
+                     "GOOGLE_APPLICATION_CREDENTIALS", "XDG_CONFIG_HOME", "ALL_PROXY"):
+            self.assertIn(kept, child)
+        self.assertNotIn("OPENAI_API_KEY", child)
+        self.assertNotIn("GH_TOKEN", child)
 
 
 if __name__ == "__main__":

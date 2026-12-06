@@ -143,7 +143,7 @@ class TestRendering(RoutingCase):
             with self.subTest(harness=harness):
                 body = self.installer.payload_body(ROOT, harness, {})
                 self.assertNotIn(self.installer.ROUTING_OPEN, body)
-                self.assertIn("Never deliberately choose a child more expensive", body)
+                self.assertIn("Never pick a child pricier than the parent", body)
 
     def test_the_raw_rule_cursor_loads_names_no_other_harness_models(self):
         # Cursor reads rules/preferences.md unrendered; every other harness
@@ -157,13 +157,17 @@ class TestRendering(RoutingCase):
                     with self.subTest(harness=harness, model=name):
                         self.assertIsNone(re.search(r"(?i)\b" + re.escape(name) + r"\b", region))
 
-    def test_rendering_is_smaller_than_the_unrendered_file(self):
-        # Each machine stops carrying the other harnesses' model names. If this
-        # ever inverts, the config has started costing what it was meant to save.
-        raw = len(self.installer.payload_body(ROOT).encode("utf-8"))
+    def test_rendered_payload_stays_compact_and_harness_scoped(self):
+        # Rendered payloads stay lean and carry only the target harness's defaults.
         for harness in self.installer.HARNESSES:
             with self.subTest(harness=harness):
-                self.assertLess(len(self.installer.payload_body(ROOT, harness, {}).encode("utf-8")), raw)
+                body = self.installer.payload_body(ROOT, harness, {})
+                self.assertLessEqual(len(body.encode("utf-8")), 800)
+                for other_harness, tiers in self.installer.routing.DEFAULTS.items():
+                    if other_harness == harness:
+                        continue
+                    for model in tiers.values():
+                        self.assertNotIn(model, body)
 
     def test_configured_models_reach_the_stanza(self):
         config = {"cursor": {"cheap": {"model": "grok-code-fast-1", "effort": None}}}
@@ -222,16 +226,16 @@ class TestInstallIdempotency(RoutingCase):
 
     def test_uninstall_leaves_the_config_alone(self):
         home = Path(self.tmp.name) / "home2"
-        (home / ".cursor").mkdir(parents=True)
-        self.write_config({"cursor": {"cheap": "fast-1"}})
+        (home / ".config" / "opencode").mkdir(parents=True)
+        self.write_config({"opencode": {"cheap": "fast-1"}})
         before = (self.data / "routing.json").read_bytes()
-        self.install("cursor", home)
-        rule = home / ".cursor" / "agents" / "leo-cheap.md"
+        self.install("opencode", home)
+        rule = home / ".config" / "opencode" / "agents" / "leo-cheap.md"
         self.assertIn("fast-1", rule.read_text())
 
         with mock.patch.dict(os.environ, {"LEOS_AGENT_LOCAL_PATH": str(self.data)}), \
              mock.patch.object(Path, "home", staticmethod(lambda: home)):
-            self.installer.run("cursor", ROOT, args(uninstall=True))
+            self.installer.run("opencode", ROOT, args(uninstall=True))
         self.assertFalse(rule.exists())
         self.assertEqual((self.data / "routing.json").read_bytes(), before)
 
@@ -404,13 +408,13 @@ class TestWriting(WriteCase):
         # The whole feature in one test: set, install, and the model is in the
         # file a session actually loads -- and a second install writes nothing.
         home = Path(self.tmp.name) / "home-write"
-        (home / ".cursor").mkdir(parents=True)
-        self.run_cli("set", "--harness", "cursor", "--runner", "fast-9")
+        (home / ".config" / "opencode").mkdir(parents=True)
+        self.run_cli("set", "--harness", "opencode", "--runner", "fast-9")
         with mock.patch.dict(os.environ, {"LEOS_AGENT_LOCAL_PATH": str(self.data)}), \
              mock.patch.object(Path, "home", staticmethod(lambda: home)):
-            self.installer.run("cursor", ROOT, args())
-            second = self.installer.run("cursor", ROOT, args())
-        rule = home / ".cursor" / "agents" / "leo-cheap.md"
+            self.installer.run("opencode", ROOT, args())
+            second = self.installer.run("opencode", ROOT, args())
+        rule = home / ".config" / "opencode" / "agents" / "leo-cheap.md"
         self.assertIn("fast-9", rule.read_text())
         self.assertFalse([r.target for r in second if r.changed])
 

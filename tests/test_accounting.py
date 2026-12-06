@@ -118,6 +118,18 @@ class SharedRules(unittest.TestCase):
         codex = accounting.event_usage({"input_tokens": 3, "cached_input_tokens": 2, "output_tokens": 1,
                                         "reasoning_output_tokens": 9})
         self.assertEqual(codex, {"input": 1, "output": 1, "cache_read": 2})
+        # Cache write subtraction still runs when cache_read is omitted.
+        codex_write_only = accounting.event_usage({"input_tokens": 100, "cache_write_input_tokens": 20, "output_tokens": 5})
+        self.assertEqual(codex_write_only, {"input": 80, "cache_write": 20, "output": 5})
+        # Nested OpenAI prompt_tokens_details / input_tokens_details cached_tokens.
+        self.assertEqual(
+            accounting.event_usage({"prompt_tokens": 50, "prompt_tokens_details": {"cached_tokens": 40}, "completion_tokens": 2}),
+            {"input": 10, "cache_read": 40, "output": 2},
+        )
+        self.assertEqual(
+            accounting.event_usage({"input_tokens": 50, "input_tokens_details": {"cached_tokens": 35}, "output_tokens": 2}),
+            {"input": 15, "cache_read": 35, "output": 2},
+        )
         self.assertEqual(accounting.event_usage({"prompt_tokens": 50, "cached_tokens": 40, "completion_tokens": 2.0}),
                          {"input": 10, "cache_read": 40, "output": 2})
         self.assertEqual(accounting.event_usage({"input": 7, "output": 1}), {"input": 7, "output": 1})
@@ -132,90 +144,32 @@ class SharedRules(unittest.TestCase):
         sonnet = pricing.resolve("claude-sonnet-5", CATALOG)
         low, high, unpriced = accounting.reference_range(sonnet, {"input": 1000, "output": 100})
         self.assertEqual((float(low), float(high), unpriced), (0.0045, 0.00825, 0))
+        # When prompt_tokens is supplied, the matching threshold tier is chosen.
+        low, high, unpriced = accounting.reference_range(sonnet, {"input": 1000, "output": 100}, prompt_tokens=1000)
+        self.assertEqual((float(low), float(high), unpriced), (0.0045, 0.0045, 0))
+        low, high, unpriced = accounting.reference_range(sonnet, {"input": 250000, "output": 100}, prompt_tokens=250000)
+        self.assertEqual((float(low), float(high), unpriced), (1.50225, 1.50225, 0))
+        # Missing cache rate falls back to prompt rate, aligned with pricing._rate().
         luna = pricing.resolve("gpt-5.6-luna", CATALOG)
         low, high, unpriced = accounting.reference_range(luna, {"input": 1000, "cache_read": 2000, "output": 10})
-        self.assertEqual((float(low), float(high), unpriced), (0.00054, 0.00054, 2000))
+        self.assertEqual((float(low), float(high), unpriced), (0.00154, 0.00154, 0))
+        # 1h ephemeral cache write rate uses input_cache_write_1h when priced, else input_cache_write / prompt.
+        cat_1h = {"schema": 1, "models": [{
+            "id": "anthropic/claude-haiku-5.5",
+            "pricing": {"prompt": "0.0000001", "completion": "0.0000005",
+                        "input_cache_write": "0.000000125", "input_cache_write_1h": "0.0000002",
+                        "overrides": [{"min_prompt_tokens": 100000, "prompt": "0.0000005",
+                                       "completion": "0.0000025", "input_cache_write": "0.000000625",
+                                       "input_cache_write_1h": "0.000001"}]},
+        }]}
+        haiku = pricing.resolve("claude-haiku-5.5", cat_1h)
+        low, high, unpriced = accounting.reference_range(
+            haiku, {"input": 100, "cache_write": 400, "cache_write_1h": 1000, "output": 20}, prompt_tokens=1500
+        )
+        self.assertAlmostEqual(float(low), 100 * 1e-7 + 400 * 1.25e-7 + 1000 * 2e-7 + 20 * 5e-7)
+        self.assertEqual((low, unpriced), (high, 0))
         unknown = pricing.resolve("private-local-model", CATALOG)
         self.assertEqual(accounting.reference_range(unknown, {"input": 5, "output": 5})[2], 10)
-
-
-class CallersAgree(Sandboxed):
-    """The drift test, kept as equality: the same records through both callers."""
-
-    def assert_same_usage(self, stats, scanned):
-        self.assertEqual({k: stats["usage"].get(k, 0) for k in FIELDS}, {k: scanned[k] for k in FIELDS})
-        self.assertEqual(stats["turns"], scanned["requests"])
-
-    def test_claude_child_usage_agrees_with_the_usage_scan(self):
-        child = self.write(self.root / "claude" / "proj" / "sess" / "subagents" / "agent-k.jsonl", [
-            # A later snapshot that omits a category keeps the earlier count.
-            claude_record("r1", "m1", {"input_tokens": 4, "output_tokens": 1, "cache_creation_input_tokens": 90}),
-            claude_record("r1", "m1", {"input_tokens": 4, "output_tokens": 60}),
-            claude_record(None, "m2", {"input_tokens": 7, "cache_read_input_tokens": 300, "output_tokens": 2}),
-            claude_record(None, "m2", {"input_tokens": 7, "cache_read_input_tokens": 300, "output_tokens": 11}),
-            claude_record(None, None, {"input_tokens": 1, "output_tokens": 1}),
-            {"type": "user", "timestamp": STAMP, "message": {"content": "brief"}},
-        ])
-        scanned = usage_scan.scan_claude(0, str(self.root / "claude"))["model_usage"]["haiku"]["subagent"]
-        stats = session_models.transcript_stats(str(child))
-        self.assert_same_usage(stats, scanned)
-        self.assertEqual(stats["usage"], {"input": 12, "cache_read": 300, "cache_write": 90, "output": 72})
-
-    def test_codex_child_usage_agrees_with_the_usage_scan(self):
-        rollout = self.write(self.root / "codex" / "sessions" / "rollout-kid.jsonl", [
-            {"type": "session_meta", "timestamp": STAMP, "payload": {"source": {"subagent": {}}}},
-            {"type": "turn_context", "timestamp": STAMP, "payload": {"model": "gpt-5.6-luna"}},
-            codex_event(info=False),  # rate limits before the first response
-            codex_event(tokens(100, 60, 9), tokens(100, 60, 9)),
-            codex_event(tokens(100, 60, 9), tokens(100, 60, 9)),
-            codex_event(tokens(250, 200, 30), tokens(150, 140, 21)),
-            codex_event(tokens(40, 10, 4), tokens(40, 10, 4)),  # a reset
-        ])
-        scan = usage_scan.scan_codex(0, str(self.root / "codex" / "sessions"))
-        stats = session_models.transcript_stats(str(rollout))
-        self.assert_same_usage(stats, scan["model_usage"]["gpt-5.6-luna"]["subagent"])
-        self.assertEqual(stats["usage"], {"input": 80, "cache_read": 210, "output": 34})
-        self.assertIs(stats["complete"], True)
-        self.assertEqual(scan["diagnostics"], {"cumulative_resets": 1})
-
-    def test_an_unestablished_codex_request_is_a_gap_to_both(self):
-        rollout = self.write(self.root / "codex" / "sessions" / "rollout-gap.jsonl", [
-            {"type": "turn_context", "timestamp": STAMP, "payload": {"model": "gpt-5.6-luna"}},
-            codex_event(tokens(100, 60, 9)),
-            codex_event(tokens(130, 60, 12), tokens(30, 0, 3)),
-        ])
-        scan = usage_scan.scan_codex(0, str(self.root / "codex" / "sessions"))
-        stats = session_models.transcript_stats(str(rollout))
-        self.assert_same_usage(stats, scan["model_usage"]["gpt-5.6-luna"]["main"])
-        self.assertIs(stats["complete"], False)
-        self.assertEqual(scan["diagnostics"], {"missing_initial_delta": 1})
-
-    def test_a_childs_reference_cost_is_the_usage_scans(self):
-        cases = [("claude-haiku-4-5", {"input": 1000, "output": 200, "cache_read": 10000, "cache_write": 50}),
-                 ("claude-sonnet-5", {"input": 3000, "output": 700}),
-                 ("claude-sonnet-5", {"input": 3000, "output": 700, "cache_read": 900}),
-                 ("gpt-5.6-luna", {"input": 400, "output": 40}),
-                 ("gpt-5.6-luna", {"input": 400, "output": 40, "cache_read": 4000}),
-                 ("private-local-model", {"input": 5, "output": 5})]
-        for model, usage in cases:
-            with self.subTest(model=model, usage=usage):
-                scanned = usage_scan.reference_cost(model, {"subagent": {k: usage.get(k, 0) for k in FIELDS}}, CATALOG)
-                reported = dispatch_log._reference_usd(model, usage, CATALOG)
-                if scanned["unpriced_tokens"]:
-                    self.assertIsNone(reported)  # the report prices a child whole or not at all
-                else:
-                    self.assertEqual(reported, (scanned["minimum_usd"], scanned["maximum_usd"]))
-
-    def test_the_dispatch_report_totals_what_the_scan_would_charge(self):
-        usage = {"input": 1000, "output": 200, "cache_read": 10000}
-        summary = dispatch_log.summarise([
-            {"v": 3, "ts": "2026-10-01T10:00:00Z", "harness": "claude", "session": "s", "decision": "allow",
-             "reason": "x", "tool": "Agent", "agent": "leo-cheap", "tier": "cheap", "call_id": "a"},
-            {"v": 3, "ts": "2026-10-01T10:00:30Z", "harness": "claude", "session": "s", "decision": "executed",
-             "agent": "leo-cheap", "call_id": "a", "outcome": "done", "verified": True,
-             "effective_model": "claude-haiku-4-5", "usage": usage}], catalog=CATALOG)
-        scanned = usage_scan.reference_cost("claude-haiku-4-5", {"subagent": {k: usage.get(k, 0) for k in FIELDS}}, CATALOG)
-        self.assertEqual(summary["cost"]["cheap"]["reference_usd"], [scanned["minimum_usd"], scanned["maximum_usd"]])
 
 
 class HookPathStaysLight(unittest.TestCase):
@@ -224,7 +178,7 @@ class HookPathStaysLight(unittest.TestCase):
         hook that writes a row loads dispatch_log; sharing the rules must not
         pull the price catalog, decimal arithmetic or the usage scanner in."""
         probe = ("import sys; sys.path.insert(0, sys.argv[1]); "
-                 "import accounting, dispatch_guard, dispatch_log, handback_contract, link_agent, outcome, session_models; "
+                 "import accounting, dispatch_guard, dispatch_log, session_models; "
                  "print(sorted(m for m in ('decimal', 'pricing', 'routing_engine', 'settings_probe', 'usage_scan') if m in sys.modules))")
         done = subprocess.run([sys.executable, "-c", probe, str(ROOT / "scripts")], capture_output=True, text=True,
                               env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, timeout=30)

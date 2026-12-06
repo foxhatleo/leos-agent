@@ -6,10 +6,10 @@ description: Watch this repository like a human reviewer. Reviews direct GitHub 
 
 # Watch review requests
 
-Resolve the absolute plugin root from `LEOS_AGENT_ROOT`, `CLAUDE_PLUGIN_ROOT`,
-`PLUGIN_ROOT`, or the nearest ancestor of this file containing
-`rules/preferences.md`. Substitute real paths in all commands. The script
-lives under the root's `scripts/`, not this skill directory.
+Resolve `<plugin-root>` to the absolute directory containing
+`rules/preferences.md` (from `LEOS_AGENT_ROOT`, `CLAUDE_PLUGIN_ROOT`,
+`PLUGIN_ROOT`, or the nearest ancestor). The script lives under
+`<plugin-root>/scripts/`, not this skill directory.
 
 Every public action waits for the user. Background reviewers investigate and
 stage private drafts; you ask about one PR at a time and then publish, as
@@ -23,13 +23,9 @@ turns. Validate interpreter, authentication, and repository first:
 python3 "<plugin-root>/scripts/watch_review.py" state -C <repo>
 ```
 
-Then arm Monitor with a specific description. Where the tool offers
-`persistent`, set it: the watch lasts the session and idle ticks cost no model
-tokens. Otherwise arm it with the longest timeout the tool allows, and re-arm
-the same command each time it expires. Each re-arm costs about one model turn,
-an accepted exception to zero-cost idle ticks. Run the command as written:
-stdout lines are the notifications, and stderr is a log that must not wake the
-session, so never add `2>&1`.
+Arm Monitor with a specific description (`persistent` if available, else max
+timeout and re-arm on expiry). Never merge stderr (`2>&1`): stdout carries
+notifications and stderr is log-only:
 
 ```
 python3 "<plugin-root>/scripts/watch_review.py" monitor -C <repo> --interval 60
@@ -103,12 +99,9 @@ private drafts and propose. Never review in this thread.
 
 ## On a review line (review-requested, re-review)
 
-1. Start the claim before anything else:
-
-   ```
+1. ```
    python3 "<plugin-root>/scripts/watch_review.py" start -C <repo> N --head FULL_SHA --claim TOKEN
    ```
-
    If it refuses, skip the line; exit 5 means queue it. `start` spends one of
    three attempts and begins a lease the running monitor keeps alive for up to
    eight hours; `renew` with the same arguments extends it. A refused renew
@@ -129,24 +122,20 @@ private drafts and propose. Never review in this thread.
 4. At its turn, show and ask per `submit.md`, and apply the answer.
 5. Then record the reviewer's stage report at the SHA actually reviewed,
    never after failed replies or staging:
-
    ```
    python3 "<plugin-root>/scripts/watch_review.py" record -C <repo> N \
      --head FULL_SHA --result /absolute/path/stage-result.json --claim TOKEN
    ```
-
    A recorded ready-to-merge is carried silently to a later head with the
    same PR diff (a merge from the base), unless approval freshness emits
    `re-approve`.
 6. On a refusal only the user can resolve (a pending draft stage refused to
    replace, exit 3, or a file too large to read), do not record or release.
    Park the head and ask:
-
    ```
    python3 "<plugin-root>/scripts/watch_review.py" block -C <repo> N \
-     --head FULL_SHA --reason "<the decision needed>" --claim TOKEN
+     --head FULL_SHA --reason "<decision needed>" --claim TOKEN
    ```
-
    After the user decides, `unblock -C <repo> N` (or `forget`) emits it again
    with fresh attempts. On any other failure, do not record; `release -C
    <repo> N --claim TOKEN` and report it. After three attempts the watcher
@@ -191,7 +180,8 @@ python3 "<plugin-root>/scripts/watch_review.py" blacklist --add LOGIN
 ```
 
 `state` shows reviewed heads, verdicts (with any carry, coverage and
-submission), watched PRs, rounds and parked heads. `forget` clears a PR's
+submission), watched PRs, rounds and parked heads (one-shot commands also accept
+`-R OWNER/REPO`). `forget` clears a PR's
 reviewed head, attempts, handled replies and any block; its stored verdict
 stays but no longer marks a head reviewed, so the PR comes back. `config`
 shows or sets approval freshness: `auto` (the default) reads the base branch's

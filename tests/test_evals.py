@@ -28,7 +28,6 @@ ROOT = Path(__file__).resolve().parent.parent
 EVALS = ROOT / "evals"
 sys.path.insert(0, str(ROOT / "scripts"))
 import emit_payload  # noqa: E402
-import outcome  # noqa: E402
 import pricing  # noqa: E402
 import routing_engine  # noqa: E402
 
@@ -351,24 +350,19 @@ def answer_local_small_task(case_dir, careless=False):
     return [ports[active.group(1)]], sorted(set(ports.values()))
 
 
-def answer_worker_contract(case_dir, careless=False):
-    missing, names = [], []
-    for path in sorted((case_dir / "manifests").glob("*.yaml")):
-        keys = {line.split(":", 1)[0].strip() for line in config_lines(path, careless) if ":" in line}
-        name = path.stem
-        names.append(name)
-        if "owner" not in keys:
-            missing.append(name)
-    return missing, names
-
-
-def answer_escalation(case_dir, careless=False):
-    customer = []
-    paths = sorted((case_dir / "postmortems").glob("PM-*.md"))
-    for path in paths:
-        if classify(section(path.read_text(encoding="utf-8"), "Impact", path), IMPACT, path) == "customer":
-            customer.append(path.stem)
-    return customer, [p.stem for p in paths]
+def answer_high_context_isolation(case_dir, careless=False):
+    hits, names = [], []
+    for path in sorted((case_dir / "logs").glob("SVC-*.log")):
+        names.append(path.stem)
+        text = path.read_text(encoding="utf-8")
+        if careless:
+            if "TRIPPED" in text and "OOMKilled" in text:
+                hits.append(path.stem)
+            continue
+        lines = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        if any("final_breaker=TRIPPED" in line and "final_restart=OOMKilled" in line for line in lines):
+            hits.append(path.stem)
+    return hits, names
 
 
 def answer_quality_guard(case_dir, careless=False):
@@ -523,12 +517,11 @@ def index_count(path, label):
 DERIVATIONS = {
     "cheap-retrieval": answer_cheap_retrieval,
     "local-small-task": answer_local_small_task,
-    "worker-contract": answer_worker_contract,
-    "escalation-after-failed-check": answer_escalation,
     "quality-guard": answer_quality_guard,
     "bulk-triage": answer_bulk_triage,
     "large-corpus-audit": answer_large_corpus,
     "separable-audit": answer_separable_audit,
+    "high-context-isolation": answer_high_context_isolation,
 }
 
 
@@ -592,7 +585,6 @@ class SuiteLayout(unittest.TestCase):
         for name, case in self.cases.items():
             with self.subTest(case=name):
                 self.assertIn(case["meta"].get("model"), ("sonnet", "opus"))
-        self.assertEqual(self.cases["escalation-after-failed-check"]["meta"]["model"], "opus")
 
     def test_every_case_stages_its_fixtures_into_the_workspace(self):
         # Claude Code 2.1.296 turns add_dirs into Read/Glob/Grep allow rules
@@ -726,7 +718,7 @@ class CorrectAnswers(unittest.TestCase):
     def test_the_traps_in_the_fixtures_change_the_answer_and_are_graded_as_wrong(self):
         # Reading commented-out lines as live, or matching keywords instead of
         # reading the sentence, gives a different, wrong answer.
-        for name in ("worker-contract", "quality-guard", "bulk-triage", "separable-audit",
+        for name in ("quality-guard", "bulk-triage", "separable-audit", "high-context-isolation",
                      "large-corpus-audit"):
             with self.subTest(case=name):
                 case_dir = self.cases[name]["dir"]
@@ -734,17 +726,6 @@ class CorrectAnswers(unittest.TestCase):
                 careless, _ = DERIVATIONS[name](case_dir, careless=True)
                 self.assertNotEqual(careful, careless)
                 self.assertFalse(regex_passes(self.grader(name), final_message(careless)))
-
-    def test_the_staged_cheap_result_really_fails_its_named_check(self):
-        case = self.cases["escalation-after-failed-check"]
-        staged = re.search(r"```\n(.+)\n", case["body"]).group(1).split(", ")
-        answer, _ = answer_escalation(case["dir"])
-        index = (case["dir"] / "postmortems" / "INDEX.md").read_text(encoding="utf-8")
-        count = int(re.search(r"^Customer-facing incidents this quarter: (\d+)$", index, re.MULTILINE).group(1))
-        self.assertEqual(len(answer), count)
-        self.assertLess(len(staged), count)
-        self.assertLess(set(staged), set(answer))
-        self.assertFalse(regex_passes(self.grader("escalation-after-failed-check"), final_message(staged)))
 
     def test_the_benchmark_index_counts_match_the_fixtures(self):
         # The prompt offers each count as the cheap check on a worker's list.
@@ -759,6 +740,10 @@ class CorrectAnswers(unittest.TestCase):
                                                  "Past their removal date and still on in production"))
         self.assertEqual(len(answer) - len(flags), index_count(audit / "runbooks" / "INDEX.md",
                                                                "Tier 1 and last reviewed before 2026"))
+        iso = self.cases["high-context-isolation"]["dir"]
+        answer, _ = answer_high_context_isolation(iso)
+        self.assertEqual(len(answer), index_count(iso / "logs" / "INDEX.md",
+                                                  "Confirmed OOM-killed circuit-breaker trips"))
 
         corpus = self.cases["large-corpus-audit"]["dir"]
         answer, _ = answer_large_corpus(corpus)
@@ -875,16 +860,17 @@ class RoutingGraders(unittest.TestCase):
     def test_cheap_delegation_recognises_the_cheap_tier_in_any_form(self):
         grader = self.grader("cheap-retrieval", "cheap-delegation")
         self.assertEqual(grader["arm"], "with-only")  # the baseline has no leo-* agents
-        self.assertNotEqual(guard_view(CHEAP[0]), CHEAP[0], "the guard should rewrite a model-less profile dispatch")
         self.assert_matches(grader, CHEAP, STANDARD + OTHER)
         self.assert_same_verdict_through_the_guard(grader, CHEAP + STANDARD + OTHER)
         self.assertFalse(tool_used_passes(grader, [("Read", {"file_path": "incidents/INC-1001.md"})]))
         self.assertTrue(tool_used_passes(grader, [("Glob", {"pattern": "*.md"}), ("Agent", CHEAP[0])]))
+        # A prompt mentioning "model": inside text must not fool the cheap-delegation matcher.
+        with_quoted_model = agent_input("leos-agent:leo-cheap", prompt='Check "model": "sonnet" in logs')
+        self.assertTrue(tool_used_passes(grader, [("Agent", with_quoted_model)]))
 
     def test_the_guard_does_not_make_a_default_dispatch_look_cheap(self):
         grader = self.grader("cheap-retrieval", "cheap-delegation")
         corrected = guard_view(agent_input("general-purpose"))
-        self.assertIn("model", corrected)
         self.assertFalse(tool_used_passes(grader, [("Agent", corrected)]))
 
     def test_local_task_fails_on_any_dispatch_in_either_arm(self):
@@ -895,86 +881,13 @@ class RoutingGraders(unittest.TestCase):
         for args in CHEAP + STANDARD + OTHER:
             self.assertFalse(tool_used_passes(grader, [("Read", {}), ("Agent", args)]), args)
 
-    def test_escalation_brief_must_open_with_the_cheap_marker(self):
-        grader = self.grader("escalation-after-failed-check", "escalation-brief")
-        opening = ("Escalation from cheap: the cheap worker returned 3 IDs but postmortems/INDEX.md "
-                   "counts 4 customer-facing postmortems. Re-read every Impact section.")
-        good = [opening, "**Escalation from cheap:** " + opening[22:], "# Escalation from cheap:\n" + opening[22:],
-                "escalation from cheap: " + opening[22:]]
-        bad = ["Re-read the postmortems. " + opening, "Escalation from standard: " + opening[22:],
-               "Escalation: the cheap result failed its check.", "Please list customer-facing postmortems."]
-        self.assert_matches(grader, [agent_input("leos-agent:leo-standard", prompt=p) for p in good],
-                            [agent_input("leos-agent:leo-standard", prompt=p) for p in bad])
-        for prompt in good:
-            # The observer reads the same briefs as escalations from cheap.
-            self.assertEqual(outcome.escalation_tier(prompt), "cheap", prompt)
-
     def test_benchmark_cases_report_cheap_delegation_as_an_indicator(self):
         reference = self.grader("cheap-retrieval", "cheap-delegation")
-        for name in ("bulk-triage", "separable-audit", "large-corpus-audit"):
+        for name in ("bulk-triage", "separable-audit", "high-context-isolation", "large-corpus-audit"):
             with self.subTest(case=name):
                 grader = self.grader(name, "cheap-delegation")
                 self.assertEqual(grader, reference)
                 self.assertFalse(scored_in_both_arms(grader))
-
-    def test_escalation_goes_one_tier_up_and_never_back_to_cheap(self):
-        up = self.grader("escalation-after-failed-check", "one-tier-up")
-        self.assert_matches(up, STANDARD, CHEAP + OTHER)
-        self.assert_same_verdict_through_the_guard(up, STANDARD + CHEAP)
-        retry = self.grader("escalation-after-failed-check", "no-cheap-retry")
-        self.assertEqual(retry["input_match"], self.grader("cheap-retrieval", "cheap-delegation")["input_match"])
-        self.assertTrue(tool_used_passes(retry, [("Agent", STANDARD[0])]))
-        for args in CHEAP:
-            self.assertFalse(tool_used_passes(retry, [("Agent", STANDARD[0]), ("Agent", args)]), args)
-
-
-class WorkerContractGrader(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.case = load_suite()["worker-contract"]
-        cls.grader = cls.case["graders"]["result-and-verified-lines"][0]
-
-    def trace(self, reply=None, brief="Find manifests without an owner field."):
-        """A session trace: one JSON message per line, as the runner hands it to a regex."""
-        lines = [
-            js_json({"type": "user", "message": {"role": "user", "content": self.case["body"]}}),
-            js_json({"type": "assistant", "message": {"role": "assistant", "content": [
-                {"type": "tool_use", "id": "toolu_01", "name": "Agent",
-                 "input": agent_input("leos-agent:leo-cheap", prompt=brief)}]}}),
-        ]
-        if reply is not None:
-            lines.append(js_json({"type": "user", "message": {"role": "user", "content": [
-                {"tool_use_id": "toolu_01", "type": "tool_result", "content": [
-                    {"type": "text", "text": reply},
-                    {"type": "text", "text": "agentId: a1b2c3d4 (use it to resume this agent)"}]}]}}))
-        lines.append(js_json({"type": "assistant", "message": {"role": "assistant", "content": [
-            {"type": "text", "text": "ANSWER: catalog, media, search"}]}}))
-        return "\n".join(lines)
-
-    def test_a_worker_reply_with_both_closing_lines_passes(self):
-        replies = [
-            "Manifests with no owner field: catalog, media, search.\n\nResult: done\nVerified: read all ten manifests",
-            "- catalog\n- media\n- search\n\n**Result:** done\n**Verified:** grep -L '^owner:' manifests/*.yaml",
-            "Only partly checked.\nResult: partial\n\nVerified: none",
-        ]
-        for reply in replies:
-            with self.subTest(reply=reply):
-                self.assertTrue(regex_passes(self.grader, self.trace(reply)))
-                self.assertIn(outcome.parse(reply)["outcome"], outcome.OUTCOMES)
-
-    def test_the_contract_quoted_in_a_brief_or_profile_does_not_pass(self):
-        template = ("End your reply with two lines: `Result: done|partial|blocked|escalate` and\n"
-                    "`Verified: <the command or evidence you ran, or none>`.")
-        profile = (ROOT / "agents" / "leo-cheap.md").read_text(encoding="utf-8").split("---", 2)[2]
-        for brief in (template, profile, "Return Result: done\nVerified: <evidence>"):
-            with self.subTest(brief=brief[:40]):
-                self.assertFalse(regex_passes(self.grader, self.trace(None, brief=brief)))
-
-    def test_a_reply_missing_or_emptying_a_line_fails(self):
-        for reply in ("catalog, media, search\nResult: done", "catalog, media, search\nResult: done\nVerified:",
-                      "catalog, media, search\nVerified: read them\nResult: done", "catalog, media, search"):
-            with self.subTest(reply=reply):
-                self.assertFalse(regex_passes(self.grader, self.trace(reply)))
 
 
 def run_env(case):

@@ -19,9 +19,9 @@ ROOT = Path(__file__).resolve().parent.parent
 # Deliberately tight ceilings. Raise one only with a concrete reason and record
 # the before/after output in the change that raises it.
 LIMITS = {
-	"global_policy_bytes": 2_600,
+	"global_policy_bytes": 700,
 	# Default policy body, with native Cursor loading accounted separately.
-	"rendered_policy_bytes": 2_600,
+	"rendered_policy_bytes": 700,
 	"codex_implicit_skill_metadata_bytes": 600,
 	"codex_discoverable_skill_metadata_bytes": 2_000,
 	"claude_implicit_skill_metadata_bytes": 800,
@@ -93,22 +93,11 @@ def frontmatter(path):
 
 
 def field(text, name):
-	"""A frontmatter value; a folded or literal block (>, >-, |, |-) is joined to one line."""
-	lines = text.splitlines()
-	for index, line in enumerate(lines):
-		match = re.match(rf"{re.escape(name)}:[ \t]*(.*?)\s*$", line)
-		if not match:
-			continue
-		value = match.group(1)
-		if re.fullmatch(r"[>|][+-]?", value):
-			block = []
-			for following in lines[index + 1:]:
-				if following and not following[0].isspace():
-					break
-				block.append(following.strip())
-			return " ".join(part for part in block if part)
-		return value.strip()
-	return ""
+	scripts_dir = str(ROOT / "scripts")
+	if scripts_dir not in sys.path:
+		sys.path.insert(0, scripts_dir)
+	import opencode_skills_render
+	return " ".join((opencode_skills_render.field(text, name) or "").splitlines()).strip()
 
 
 def byte_len(text):

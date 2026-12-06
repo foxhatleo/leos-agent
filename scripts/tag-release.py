@@ -238,60 +238,75 @@ def main(argv=None):
 		if dirty:
 			raise TagError("refusing to release a dirty checkout: " + ", ".join(dirty))
 
+		released_sha = head_sha()
 		version = apply_bump()
 		tag = f"v{version}"
-		if git("rev-parse", "-q", "--verify", f"refs/tags/{tag}", check=False).returncode == 0:
-			raise TagError(
-				f"{tag} already exists in this checkout; {args.branch}'s version is behind the "
-				"release tags, so bump.py cannot derive an unused one"
-			)
+		committed = False
+		tagged = False
+		landed = False
+		try:
+			if git("rev-parse", "-q", "--verify", f"refs/tags/{tag}", check=False).returncode == 0:
+				raise TagError(
+					f"{tag} already exists in this checkout; {args.branch}'s version is behind the "
+					"release tags, so bump.py cannot derive an unused one"
+				)
 
-		verify(args.verify)
+			verify(args.verify)
 
-		if args.dry_run:
-			print(f"would release {tag} from {head_sha()}", flush=True)
-			# The bump had to happen for the verification above to mean anything,
-			# so put the tree back rather than leaving a rehearsal on disk.
-			git("checkout", "--", *VERSIONED)
-			return 0
+			if args.dry_run:
+				print(f"would release {tag} from {released_sha}", flush=True)
+				return 0
 
-		released_sha = head_sha()
-		commit = commit_release(version, released_sha, name=args.author_name, email=args.author_email)
-		create_tag(tag, name=args.author_name, email=args.author_email)
+			commit = commit_release(version, released_sha, name=args.author_name, email=args.author_email)
+			committed = True
+			create_tag(tag, name=args.author_name, email=args.author_email)
+			tagged = True
 
-		pushed, output = atomic_push(args.remote, args.branch, tag, released_sha)
-		if pushed:
-			emit_outputs(args.github_output, tag)
-			print(f"released {tag} at {commit}", flush=True)
-			return 0
+			pushed, output = atomic_push(args.remote, args.branch, tag, released_sha)
+			if pushed:
+				landed = True
+				emit_outputs(args.github_output, tag)
+				print(f"released {tag} at {commit}", flush=True)
+				return 0
 
-		verdict = classify_rejection(output)
-		if verdict == "raced":
-			# Nothing moved: the push was atomic, so the tag was rejected with the
-			# branch. Whatever moved main -- a newer commit, or a force-push back to
-			# an older one -- started a run of its own, which releases that tip; this
-			# run's commit is either already inside it or was deliberately withdrawn.
-			undo_local(tag, released_sha)
-			emit_outputs(args.github_output, "")
-			print(
-				f"{args.branch} moved while this run prepared {tag}; deferring to the run "
-				f"for the newer tip. Nothing was pushed.\n{output}",
-				flush=True,
-			)
-			return 0
-		if verdict == "tag-taken":
-			raise TagError(
-				f"{tag} already exists on {args.remote} but {args.branch} did not move; "
-				f"{args.branch}'s version and the release tags disagree, and no bump can "
-				f"resolve that from here: {output}"
-			)
-		if push_landed(args.remote, args.branch, commit):
-			emit_outputs(args.github_output, tag)
-			print(f"released {tag} at {commit}", flush=True)
-			print(f"warning: the push reported failure but the remote is at {commit}: {output}",
-			      file=sys.stderr)
-			return 0
-		raise TagError(f"git push failed for a reason that is not a race: {output}")
+			verdict = classify_rejection(output)
+			if verdict == "raced":
+				# Nothing moved: the push was atomic, so the tag was rejected with the
+				# branch. Whatever moved main -- a newer commit, or a force-push back to
+				# an older one -- started a run of its own, which releases that tip; this
+				# run's commit is either already inside it or was deliberately withdrawn.
+				undo_local(tag, released_sha)
+				committed = False
+				tagged = False
+				emit_outputs(args.github_output, "")
+				print(
+					f"{args.branch} moved while this run prepared {tag}; deferring to the run "
+					f"for the newer tip. Nothing was pushed.\n{output}",
+					flush=True,
+				)
+				return 0
+			if verdict == "tag-taken":
+				raise TagError(
+					f"{tag} already exists on {args.remote} but {args.branch} did not move; "
+					f"{args.branch}'s version and the release tags disagree, and no bump can "
+					f"resolve that from here: {output}"
+				)
+			if push_landed(args.remote, args.branch, commit):
+				landed = True
+				emit_outputs(args.github_output, tag)
+				print(f"released {tag} at {commit}", flush=True)
+				print(f"warning: the push reported failure but the remote is at {commit}: {output}",
+				      file=sys.stderr)
+				return 0
+			raise TagError(f"git push failed for a reason that is not a race: {output}")
+		finally:
+			if not landed:
+				if tagged:
+					undo_local(tag, released_sha)
+				elif committed:
+					git("reset", "--hard", "--quiet", released_sha, check=False)
+				else:
+					git("checkout", "--", *VERSIONED, check=False)
 	except TagError as exc:
 		print(f"error: {exc}", file=sys.stderr)
 		return 1

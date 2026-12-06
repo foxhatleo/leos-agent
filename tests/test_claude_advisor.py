@@ -127,6 +127,22 @@ class TestOptIn(AdvisorCase):
             self.assertEqual(self.run_cli("set", bad, "--apply")[0], 1, bad)
         self.assertEqual(self.settings.read_text(), "{}")
 
+    def test_apply_creates_missing_settings_file_and_restore_removes_it(self):
+        self.claude.mkdir()
+        code, _, out = self.run_cli("set", "opus", "--apply")
+        self.assertEqual((code, out["applied"]), (0, True))
+        self.assertEqual(json.loads(self.settings.read_text()), {"advisorModel": "opus"})
+        code, _, restored = self.run_cli("restore", out["backup"])
+        self.assertEqual((code, restored["restored_files"]), (0, 1))
+        self.assertFalse(self.settings.exists())
+
+    def test_apply_refuses_concurrent_creation(self):
+        self.claude.mkdir()
+        path, original, text, _ = claude_advisor.plan("user", "opus")
+        path.write_text('{"other": 1}\n', encoding="utf-8")
+        with self.assertRaises(claude_advisor.Refused):
+            claude_advisor.apply(path, original, text)
+
     def test_show_reports_where_it_is_set(self):
         self.write('{"advisorModel": "opus", "env": {"ANTHROPIC_API_KEY": "sk-secret-value"}}')
         code, raw, out = self.run_cli("show")

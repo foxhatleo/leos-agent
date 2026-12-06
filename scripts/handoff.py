@@ -61,7 +61,7 @@ def frontmatter(path):
     """Parse the leading --- block. Returns {} for a file without one."""
     data = {}
     try:
-        with open(path) as fh:
+        with open(path, encoding="utf-8") as fh:
             if fh.readline().strip() != "---":
                 return data
             for line in fh:
@@ -70,7 +70,7 @@ def frontmatter(path):
                 key, sep, value = line.partition(":")
                 if sep:
                     data[key.strip()] = value.strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return {}
     return data
 
@@ -79,7 +79,7 @@ def title_of(path):
     """The first `# ` heading: after the frontmatter when there is one, from
     the top of the file when there is not."""
     try:
-        with open(path) as fh:
+        with open(path, encoding="utf-8") as fh:
             first = fh.readline()
             if first.strip() == "---":
                 for line in fh:
@@ -90,18 +90,47 @@ def title_of(path):
             for line in fh:
                 if line.startswith("# "):
                     return line[2:].strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         pass
     return ""
 
 
-def age_of(created):
+_STAMP_RE = re.compile(
+    r"(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}(?::\d{2}(?::\d{2})?)?)(?:[.,](\d+))?(Z|[+-]\d{2}(?::?\d{2})?)?)?",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _parse_iso(created):
+    if not isinstance(created, str):
+        return None
+    match = _STAMP_RE.fullmatch(created.strip())
+    if not match:
+        return None
+    date, clock, fraction, offset = match.groups()
+    if fraction and clock.count(":") != 2:
+        return None
+    text = date + ("T" + clock if clock else "")
+    if fraction:
+        text += "." + (fraction + "00000")[:6]
+    if offset and offset.upper() == "Z":
+        text += "+00:00"
+    elif offset:
+        digits = offset[1:].replace(":", "")
+        text += offset[0] + digits[:2] + ":" + (digits[2:] or "00")
     try:
-        stamp = dt.datetime.fromisoformat(created.replace("Z", "+00:00"))
-    except (ValueError, AttributeError):
-        return "?"
+        stamp = dt.datetime.fromisoformat(text)
+    except (ValueError, OverflowError):
+        return None
     if stamp.tzinfo is None:
         stamp = stamp.replace(tzinfo=dt.timezone.utc)
+    return stamp
+
+
+def age_of(created):
+    stamp = _parse_iso(created)
+    if stamp is None:
+        return "?"
     delta = dt.datetime.now(dt.timezone.utc) - stamp
     minutes = int(delta.total_seconds() // 60)
     if minutes < 60:
@@ -113,11 +142,18 @@ def age_of(created):
 
 def entries():
     out = []
-    for entry in os.scandir(handoff_dir()):
-        if entry.is_file(follow_symlinks=False) and entry.name.endswith(".md") and SLUG.fullmatch(entry.name[:-3]):
+    with os.scandir(handoff_dir()) as it:
+        for entry in it:
+            try:
+                if entry.is_file(follow_symlinks=False) and entry.name.endswith(".md") and SLUG.fullmatch(entry.name[:-3]):
+                    mtime = entry.stat(follow_symlinks=False).st_mtime
+                else:
+                    continue
+            except OSError:
+                continue
             name = entry.name[:-3]
             meta = frontmatter(entry.path)
-            out.append((name, entry.path, meta, entry.stat().st_mtime))
+            out.append((name, entry.path, meta, mtime))
     out.sort(key=lambda row: row[3], reverse=True)
     return out
 
@@ -163,7 +199,7 @@ def cmd_new(argv):
         # "? ?" in the listing, and the timestamp is one less thing a writer can
         # get wrong by composing it.
         created = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        with os.fdopen(fd, "w") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write("---\ncreated: %s\n---\n" % created)
         break
     print(name)
@@ -189,12 +225,17 @@ def cmd_list(argv):
             sys.exit("handoff: --limit needs a number")
     here = os.path.realpath(os.getcwd())
 
+    def _is_ancestor(parent, child):
+        return parent == "/" or child.startswith(parent + os.sep)
+
     def collect(unfiltered):
+        if limit <= 0:
+            return []
         rows = []
         for name, path, meta, _ in entries():
             cwd = os.path.realpath(meta.get("cwd", "")) if meta.get("cwd") else ""
             if not unfiltered and cwd:
-                related = here == cwd or here.startswith(cwd + os.sep) or cwd.startswith(here + os.sep)
+                related = here == cwd or _is_ancestor(cwd, here) or _is_ancestor(here, cwd)
                 if not related:
                     continue
             rows.append((name, age_of(meta.get("created", "")), meta.get("repo", meta.get("cwd", "?")), title_of(path)))

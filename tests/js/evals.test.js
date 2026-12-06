@@ -28,8 +28,8 @@ const graders = () => {
 };
 
 const all = graders();
-const agent = (subagent_type, model) => JSON.stringify(
-  { description: 'Scan the fixture files', prompt: 'Read every file and report.', ...(subagent_type && { subagent_type }), ...(model && { model }) });
+const agent = (subagent_type, model, prompt = 'Read every file and report.') => JSON.stringify(
+  { description: 'Scan the fixture files', prompt, ...(subagent_type && { subagent_type }), ...(model && { model }) });
 
 test('every grader regex compiles as JavaScript with its flags', () => {
   assert.ok(Object.keys(all).length >= 5);
@@ -40,39 +40,27 @@ test('every grader regex compiles as JavaScript with its flags', () => {
   }
 });
 
-test('tier graders read the effective tier from JSON.stringify input', () => {
+test('cheap-delegation grader reads the effective tier from JSON.stringify input even when prompt mentions model:', () => {
   const cheap = new RegExp(all['cheap-retrieval/cheap-delegation'].inputMatch);
-  const standard = new RegExp(all['escalation-after-failed-check/one-tier-up'].inputMatch);
-  for (const input of [agent('leos-agent:leo-cheap'), agent('leo-runner'), agent('general-purpose', 'haiku'),
-    agent('leos-agent:leo-standard', 'haiku')]) {
+  for (const input of [
+    agent('leos-agent:leo-cheap'),
+    agent('leo-runner'),
+    agent('general-purpose', 'haiku'),
+    agent('leos-agent:leo-standard', 'haiku'),
+    agent('leos-agent:leo-cheap', undefined, 'Check "model": "sonnet" in config'),
+  ]) {
     assert.ok(cheap.test(input), input);
-    assert.ok(!standard.test(input), input);
   }
-  for (const input of [agent('leos-agent:leo-standard'), agent('general-purpose', 'sonnet')]) {
-    assert.ok(standard.test(input), input);
+  for (const input of [
+    agent('leos-agent:leo-standard'),
+    agent('general-purpose', 'sonnet'),
+    agent('general-purpose'),
+    agent('other-plugin:leo-cheap'),
+    agent('leos-agent:leo-premium'),
+    agent('leos-agent:leo-cheap', 'sonnet'),
+  ]) {
     assert.ok(!cheap.test(input), input);
   }
-  for (const input of [agent('general-purpose'), agent('other-plugin:leo-cheap'), agent('leos-agent:leo-premium')]) {
-    assert.ok(!cheap.test(input) && !standard.test(input), input);
-  }
-});
-
-test('escalation brief must open with the marker', () => {
-  const brief = new RegExp(all['escalation-after-failed-check/escalation-brief'].inputMatch);
-  const withPrompt = (prompt) => JSON.stringify({ description: 'Escalate', prompt, subagent_type: 'leos-agent:leo-standard' });
-  assert.ok(brief.test(withPrompt('Escalation from cheap: the result failed its count check.')));
-  assert.ok(brief.test(withPrompt('**Escalation from cheap:** the result failed its count check.')));
-  assert.ok(!brief.test(withPrompt('Please redo this. Escalation from cheap: it failed.')));
-});
-
-test('worker contract grader reads a JSON-escaped tool result line', () => {
-  const g = all['worker-contract/result-and-verified-lines'];
-  const contract = new RegExp(g.pattern, g.flags);
-  const line = (text) => JSON.stringify({ type: 'user', message: { role: 'user', content: [
-    { tool_use_id: 'toolu_01', type: 'tool_result', content: [{ type: 'text', text }] }] } });
-  assert.ok(contract.test(line('catalog, media, search\n\nResult: done\nVerified: read all ten manifests')));
-  assert.ok(!contract.test(line('End with `Result: done|partial|blocked|escalate` and\n`Verified: <evidence>`')));
-  assert.ok(!contract.test(line('catalog, media, search\nResult: done')));
 });
 
 test('answer lines anchor per line under the m flag', () => {
@@ -80,4 +68,7 @@ test('answer lines anchor per line under the m flag', () => {
   const answer = new RegExp(g.pattern, g.flags);
   assert.ok(answer.test('Checked all eighteen.\n\nANSWER: INC-1003, INC-1008, INC-1015\n'));
   assert.ok(!answer.test('Checked all eighteen.\n\nANSWER: INC-1003, INC-1008, INC-1015, INC-1016\n'));
+  const iso = new RegExp(all['high-context-isolation/correct-answer'].pattern, all['high-context-isolation/correct-answer'].flags);
+  assert.ok(iso.test('ANSWER: SVC-04, SVC-13, SVC-21\n'));
+  assert.ok(!iso.test('ANSWER: SVC-04, SVC-13\n'));
 });

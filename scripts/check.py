@@ -25,7 +25,6 @@ Each numbered comment in main() states one invariant and why it holds. By topic
   8        malformed markers refuse rather than swallow content [marker safety]
   9        no identifying strings: denied tokens (by hash), real home paths and
            the maintainer's name in shipped prompt text [identifying strings]
-  10       the Claude policy render differs from the raw one only by CLAUDE_DROP
   11       every script parses with the Python 3.9 grammar [python floor]
   12       every documented script command parses against the script's
            build_parser() [documented commands]
@@ -167,7 +166,7 @@ def plugin_root_violations(text):
 	problems = []
 	if re.search(r"CLAUDE_PLUGIN_ROOT\}?/", text):
 		problems.append("builds a path from CLAUDE_PLUGIN_ROOT; write <plugin-root>/... and resolve it first")
-	for prefix in re.findall(r'(?m)^\s*python3\s+"?(\S*?)scripts/[\w.-]+\.py', text):
+	for prefix in re.findall(r'(?:^[ \t]*|[;&|][ \t]*|\b\w+=\S+[ \t]+)python3[ \t]+"?(\S*?)scripts/[\w.-]+\.py', text, re.MULTILINE):
 		if prefix != "<plugin-root>/":
 			problems.append(f"runs {prefix or './'}scripts/...; every script invocation goes through <plugin-root>/scripts/")
 	return problems
@@ -420,7 +419,6 @@ DASHES = ("\u2014", "\u2015")
 DASH_DETECTORS = {
 	"scripts/check.py": {"DASHES"},
 	"scripts/ghreview.py": {"EM_DASHES"},
-	"scripts/outcome.py": {"_SEP"},
 }
 
 
@@ -564,12 +562,6 @@ def main():
 	if shared_hooks.is_file():
 		data = json.loads(shared_hooks.read_text(encoding="utf-8"))
 		check(isinstance(data.get("hooks"), dict), "hooks/hooks.json: needs a top-level `hooks` object")
-	cursor_hooks = ROOT / "hooks" / "hooks-cursor.json"
-	check(cursor_hooks.is_file(), "hooks/hooks-cursor.json is missing (Cursor reads it)")
-	if cursor_hooks.is_file():
-		data = json.loads(cursor_hooks.read_text(encoding="utf-8"))
-		check(data.get("version") == 1, "hooks/hooks-cursor.json: Cursor requires version 1")
-		check(isinstance(data.get("hooks"), dict), "hooks/hooks-cursor.json: needs a top-level `hooks` object")
 
 	# 6b. The dispatch guard must actually be wired, and reachable once shipped.
 	# A matcher is not decoration: without one the guard spawns a python3 per
@@ -579,18 +571,26 @@ def main():
 	# the failure that put this script in scripts/ rather than hooks/.
 	shipped = tuple(entry for entry in json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["files"] if not entry.startswith("!"))
 	shared_data = json.loads(shared_hooks.read_text(encoding="utf-8"))
-	cursor_data = json.loads(cursor_hooks.read_text(encoding="utf-8"))
 	pre = (shared_data.get("hooks") or {}).get("PreToolUse") or []
 	check(bool(pre), "hooks/hooks.json: no PreToolUse entry (the dispatch guard is not wired)")
-	cursor_pre = (cursor_data.get("hooks") or {}).get("subagentStart") or []
-	check(bool(cursor_pre), "hooks/hooks-cursor.json: no subagentStart entry (Cursor gets no model ceiling)")
 	for entry in pre:
 		check(bool(entry.get("matcher")), "hooks/hooks.json: PreToolUse needs a matcher, or it spawns on every tool call")
+	import posixpath
+	modules = shared_data.get("modules") or []
+	check(isinstance(modules, list) and bool(modules), "hooks/hooks.json: expected a non-empty `modules` list")
+	for mod in modules if isinstance(modules, list) else ():
+		if not isinstance(mod, str):
+			check(False, f"hooks/hooks.json: module entry must be a string, got {mod!r}")
+			continue
+		target = posixpath.normpath(posixpath.join("hooks", mod))
+		check(target.startswith("hooks/") and (ROOT / target).is_file(), f"hooks/hooks.json: module {mod!r} does not exist")
+		check(any(target.startswith(entry) for entry in shipped),
+			f"hooks/hooks.json: module {target} is outside package.json files; npm installs would not get it")
 
-	# 6c. Claude injects its policy at session start; Cursor reads the native
-	# rule. Below, every hook command in every native manifest, observers
-	# included, names its harness, keeps a sane timeout, and reaches a shipped
-	# script, and the modules those scripts load import cleanly.
+	# 6c. Claude injects its policy at session start; Cursor reads rules/preferences.md
+	# raw as an always-apply rule without hooks or copied agents. Below, every hook
+	# command in each native manifest names its harness, keeps a sane timeout,
+	# and reaches a shipped script, and the modules those scripts load import cleanly.
 	session_start = (shared_data.get("hooks") or {}).get("SessionStart") or []
 	check(bool(session_start), "hooks/hooks.json: no SessionStart entry (the payload emitter is not wired)")
 	for entry in session_start:
@@ -600,18 +600,13 @@ def main():
 		any("scripts/emit_payload.py" in c for c in session_start_commands),
 		"hooks/hooks.json: SessionStart does not resolve to scripts/emit_payload.py",
 	)
-	cursor_hook_keys = cursor_data.get("hooks") or {}
-	check(
-		all("emit_payload.py" not in entry.get("command", "") for entries in cursor_hook_keys.values() for entry in entries),
-		"Cursor must observe lifecycle without injecting a duplicate policy",
-	)
 
-	# Validate every command in each native manifest, including lifecycle observers.
+	# Validate every command in each native manifest.
 	commands = []
 	for filename, harness_name in (("hooks.json", "claude"), ("hooks-codex.json", "codex")):
 		manifest = json.loads((ROOT / "hooks" / filename).read_text())
 		hooks = manifest.get("hooks", {})
-		for required in ("SessionStart", "PreToolUse", "SubagentStop"):
+		for required in ("SessionStart", "PreToolUse"):
 			check(bool(hooks.get(required)), f"{filename}: missing {required}")
 		for entries in hooks.values():
 			for entry in entries:
@@ -620,12 +615,6 @@ def main():
 					commands.append(command)
 					check(f"LEOS_AGENT_HARNESS={harness_name}" in command, f"{filename}: hook must explicitly select {harness_name}")
 					check(isinstance(hook.get("timeout"), (int, float)) and 0 < hook["timeout"] <= 10, f"{filename}: invalid timeout")
-	for required in ("sessionStart", "subagentStart", "subagentStop"):
-		check(bool(cursor_hook_keys.get(required)), f"Cursor: missing {required}")
-	for entries in cursor_hook_keys.values():
-		for hook in entries:
-			commands.append(hook.get("command", ""))
-			check(isinstance(hook.get("timeout"), (int, float)) and 0 < hook["timeout"] <= 10, "Cursor: invalid timeout")
 	for command in commands:
 		match = re.search(r"(?:\$\{[A-Z_]+\}|\./)?/?((?:scripts|hooks)/[\w./-]+\.py)", command)
 		check(match is not None, f"hooks: cannot find a script path in command {command!r}")
@@ -637,7 +626,7 @@ def main():
 	# The guard's own modules must import cleanly: a hook that cannot even load
 	# fails open on every dispatch, silently, which is the one failure mode that
 	# looks exactly like everything working.
-	for name in ("dispatch_guard", "dispatch_log", "outcome", "observe_agent", "handback_contract", "accounting", "usage_scan", "payload", "emit_payload", "compact_nudge"):
+	for name in ("dispatch_guard", "dispatch_log", "session_models", "accounting", "usage_scan", "payload", "emit_payload", "compact_nudge", "opencode_skills", "opencode_skills_render"):
 		path = ROOT / "scripts" / f"{name}.py"
 		check(path.is_file(), f"scripts/{name}.py is missing")
 		if path.is_file():
@@ -691,12 +680,9 @@ def main():
 	# that names no model, and a model that does not know that wastes a turn
 	# finding out. Prose elsewhere may be trimmed; this line pays for itself.
 	payload_text = (ROOT / "rules" / "preferences.md").read_text(encoding="utf-8")
-	check(all(tier in payload_text for tier in ("Cheap:", "Standard:", "Parent-level:")), "rules/preferences.md: missing three-tier guidance")
-	# The escalation contract is two tokens the guard and the observer parse:
-	# the brief header and the worker's closing line. Prose around them may
-	# change; the tokens themselves are load-bearing on every harness.
-	check("Escalation from" in payload_text and "Result:" in payload_text,
-		"rules/preferences.md: missing the escalation contract (Escalation from / Result:)")
+	check(all(tier in payload_text.lower() for tier in ("cheap", "standard", "premium")), "rules/preferences.md: missing three-tier guidance")
+	check("Never pick a child pricier than the parent" in payload_text and "Verify results yourself with evidence" in payload_text,
+		"rules/preferences.md: missing ceiling or verification rule")
 
 	# 5a-twins. The Codex TOMLs are hand-maintained twins of agents/*.md. Nothing
 	# syncs them, so a contract edited into one body and not the other would ship
@@ -721,6 +707,11 @@ def main():
 	# own copy sets, so a skill added there can never slip past this check.
 	copied = ["skills/install/SKILL.md"]
 	copied.extend(f"payload/codex-agents/{name}.toml" for name in installer.CODEX_AGENTS)
+	all_portable_skills = {p.parent.name for p in sorted((ROOT / "skills").glob("*/SKILL.md"))}
+	check(
+		set(installer.OPENCODE_SKILLS) | {"install"} == all_portable_skills,
+		f"leo-install.py OPENCODE_SKILLS {set(installer.OPENCODE_SKILLS) | {'install'}!r} != skills/ {all_portable_skills!r}",
+	)
 	for name in installer.OPENCODE_SKILLS:
 		copied.append(f"skills/{name}/SKILL.md")
 		copied.extend(str(p.relative_to(ROOT)) for p in sorted((ROOT / "skills" / name / "reference").glob("*.md")))
@@ -787,18 +778,15 @@ def main():
 		check(re.search(r"^description:", fm, re.MULTILINE) is not None, f"{rel}: needs description")
 		check(re.search(r"^model:\s*\S", fm, re.MULTILINE) is not None, f"{rel}: needs an explicit model")
 		check(re.search(r"^tools:\s*\S", fm, re.MULTILINE) is not None, f"{rel}: needs an explicit tools allowlist")
-		# On Cursor this sentence is the only form the no-delegation rule takes:
-		# native_agent copies the body verbatim and Cursor publishes no per-agent
-		# tool restriction. Editing it away during prose tidying would silently
-		# remove the rule on that harness, so it is load-bearing, not decorative.
+		# Workers never delegate except the reviewer's read-only lenses.
 		if agent.stem != "leo-reviewer":
 			check("do not spawn further agents" in text.lower(),
-				f"{rel}: the worker body must keep its no-delegation sentence; on Cursor it is the only carrier")
+				f"{rel}: the worker body must keep its no-delegation sentence")
 
 	# Unconfigured routing must omit the model key. Writing Claude Code's
-	# "inherit" into a Cursor or OpenCode agent states a model identifier the
-	# harness cannot resolve, and claims a routing decision nobody made.
-	for harness in ("cursor", "opencode"):
+	# "inherit" into an OpenCode agent states a model identifier the harness
+	# cannot resolve, and claims a routing decision nobody made.
+	for harness in ("opencode",):
 		for name in installer.CODEX_AGENTS:
 			fm = installer.native_agent(ROOT, name, harness, {}).split("---", 2)[1]
 			check("model:" not in fm, f"{harness}/{name}: unconfigured routing must omit model:, not invent one")
@@ -830,8 +818,8 @@ def main():
 			f"routing: rendering {harness} twice is not byte-identical",
 		)
 		check(
-			len(rendered.encode("utf-8")) < len(prefs_body.encode("utf-8")),
-			f"routing: {harness}'s rendered payload is not smaller than the unrendered file",
+			len(rendered.encode("utf-8")) <= 700,
+			f"routing: {harness}'s rendered payload exceeds 700 bytes",
 		)
 
 	# 5c. Plugin-root references. Skill, command, and agent text points at plugin
@@ -924,27 +912,41 @@ def main():
 			CLAUDE_CONFIG_DIR=str(cfgs["claude"]), HERMES_HOME=str(sandbox / "hermes"),
 			PI_CODING_AGENT_DIR=str(sandbox / "pi"), XDG_CONFIG_HOME=str(sandbox / "xdg"),
 			LEOS_AGENT_LOCAL_PATH=str(sandbox / "data"), LEOS_AGENT_ROOT=str(ROOT),
-			LEOS_AGENT_PRICE_REFRESH="off", PYTHONDONTWRITEBYTECODE="1")
+			LEOS_AGENT_PRICE_REFRESH="off", PYTHONDONTWRITEBYTECODE="1",
+			PATH=os.pathsep.join(
+				d for d in os.environ.get("PATH", "").split(os.pathsep)
+				if d and not os.access(os.path.join(d, "opencode"), os.X_OK)
+			))
 
-		def install(harness, *flags):
+		def install(harness, *flags, run_env=None):
 			result = subprocess.run([sys.executable, str(ROOT / "scripts" / "leo-install.py"), harness, *flags],
-				env=env, cwd=str(sandbox), capture_output=True, text=True, timeout=60)
+				env=run_env or env, cwd=str(sandbox), capture_output=True, text=True, timeout=60)
 			check(result.returncode == 0, f"leo-install.py {harness} {' '.join(flags)} exited {result.returncode}: "
 				f"{(result.stdout + result.stderr).strip()[-400:]}")
 			return result
 
-		for harness in ("codex", "opencode"):
+		def verify_roundtrip(harness, label, run_env=None):
 			before = snapshot(cfgs[harness])
-			install(harness)
+			install(harness, run_env=run_env)
 			installed = snapshot(cfgs[harness])
-			check(installed != before, f"installer idempotency ({harness}): the install wrote nothing")
-			rerun = install(harness)
-			check(snapshot(cfgs[harness]) == installed, f"installer idempotency ({harness}): a rerun changed bytes")
-			check("\n0 target(s) changed" in rerun.stdout, f"installer idempotency ({harness}): a rerun reported changes")
-			install(harness, "--check")
-			install(harness, "--uninstall")
+			check(installed != before, f"installer idempotency ({label}): the install wrote nothing")
+			rerun = install(harness, run_env=run_env)
+			check(snapshot(cfgs[harness]) == installed, f"installer idempotency ({label}): a rerun changed bytes")
+			check("\n0 target(s) changed" in rerun.stdout, f"installer idempotency ({label}): a rerun reported changes")
+			install(harness, "--check", run_env=run_env)
+			install(harness, "--uninstall", run_env=run_env)
 			check(snapshot(cfgs[harness]) == before,
-				f"installer idempotency ({harness}): uninstall did not restore the config directory byte for byte")
+				f"installer idempotency ({label}): uninstall did not restore the config directory byte for byte")
+
+		for harness in ("codex", "opencode"):
+			verify_roundtrip(harness, harness)
+		v2_bin = sandbox / "opencode-v2-bin"
+		v2_bin.mkdir()
+		stub = v2_bin / "opencode"
+		stub.write_text("#!/bin/sh\necho 'opencode v2.0.26'\n", encoding="utf-8")
+		stub.chmod(0o755)
+		env_v2 = {**env, "PATH": str(v2_bin) + (os.pathsep + env["PATH"] if env["PATH"] else "")}
+		verify_roundtrip("opencode", "opencode-v2", run_env=env_v2)
 		check((cfgs["opencode"] / "opencode.jsonc").read_text() == user_config, "uninstall changed the user's JSONC")
 
 		install("claude")
@@ -964,28 +966,6 @@ def main():
 	for problem in identifying_string_problems(ROOT):
 		check(False, f"identifying strings: {problem}")
 	check(True, "identifying strings")
-
-	# 10. The Claude-only policy drops must not orphan. Every CLAUDE_DROP entry has
-	# to match rules/preferences.md (an edit to the policy would otherwise stop
-	# dropping silently, or make the render fail at session start), and the Claude
-	# render may differ from the raw render only by those drops: strip them from
-	# the raw text by hand and the two must be equal.
-	sys.path.insert(0, str(ROOT / "scripts"))
-	import payload as payload_module
-	raw_policy = payload_module.payload_body(ROOT, "codex", {})
-	check(bool(payload_module.CLAUDE_DROP), "CLAUDE_DROP is empty; delete the mechanism or add entries")
-	for entry in payload_module.CLAUDE_DROP:
-		hits = payload_module._drop_pattern(entry).findall(raw_policy)
-		check(len(hits) == 1, f"CLAUDE_DROP entry matches {len(hits)} time(s) in rules/preferences.md, want 1: {entry!r}")
-	if all(len(payload_module._drop_pattern(e).findall(raw_policy)) == 1 for e in payload_module.CLAUDE_DROP):
-		by_hand = raw_policy
-		for entry in payload_module.CLAUDE_DROP:
-			by_hand = payload_module._drop_pattern(entry).sub("", by_hand, count=1)
-		claude_policy = payload_module.payload_body(ROOT, "claude", {})
-		routing_claude = payload_module.routing.stanza("claude", {})
-		routing_codex = payload_module.routing.stanza("codex", {})
-		check(by_hand.replace(routing_codex, routing_claude) == claude_policy,
-			"the Claude render differs from the raw policy by more than CLAUDE_DROP")
 
 	# 11. Every script parses with the Python 3.9 grammar.
 	for problem in python_floor_problems(ROOT):

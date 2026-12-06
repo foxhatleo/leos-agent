@@ -162,6 +162,12 @@ class TestRewrite(BumpFixture):
             for rel in VERSIONED:
                 self.assertEqual((root / rel).read_bytes(), before[rel], rel)
 
+    def test_quoted_yaml_versions_are_rewritten_preserving_quotes(self):
+        for quote in ('"', "'"):
+            text = f"name: leos-agent\nversion: {quote}9.9.9{quote}\n"
+            updated = self.bump.rewrite_yaml_version(text, "9.9.9", "12.2026090700.0", "plugin.yaml")
+            self.assertEqual(updated, f"name: leos-agent\nversion: {quote}12.2026090700.0{quote}\n")
+
 
 class TestCheckMode(BumpFixture):
     # do_check reports to stdout; swallow it so a passing suite stays readable.

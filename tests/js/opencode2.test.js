@@ -27,7 +27,6 @@ const rows = () => {
 };
 
 const SOL = { providerID: 'openai', id: 'gpt-5.6-sol' };
-const LUNA = { providerID: 'openai', id: 'gpt-5.6-luna' };
 
 // A context shaped like the one OpenCode 2 passes to setup().
 const load = async (agents = [], existing = []) => {
@@ -64,15 +63,17 @@ test('one default export serves both plugin APIs', () => {
   assert.equal(typeof plugin.server, 'function');
 });
 
-test('the context hook adds the rendered policy once per request', async () => {
+test('the context hook adds the rendered policy once per request and caches across sessions', async () => {
   const { hooks } = await load();
+  assert.equal(hooks['tool.execute.after'], undefined);
   const first = request('s1');
   await hooks['session.context'](first);
   assert.equal(first.system.length, 2);
   assert.match(first.system[1].text, /^# Cost-aware delegation/);
-  const again = request('s1');
-  await hooks['session.context'](again);
-  assert.deepEqual(again.system, first.system);
+  const secondSession = request('s2');
+  await hooks['session.context'](secondSession);
+  assert.equal(secondSession.system.length, 2);
+  assert.equal(secondSession.system[1].text, first.system[1].text);
   // A system prompt that already carries it, as a loaded instructions file would.
   const carried = request('s1');
   carried.system.push({ type: 'text', text: `<!-- Managed by leos-agent. -->\n${first.system[1].text}\n` });
@@ -101,36 +102,6 @@ test('other tools pass untouched without listing agents', async () => {
   await hooks['tool.execute.before'](event);
   assert.deepEqual(event.input, { command: 'pwd' });
   assert.equal(listed(), 0);
-});
-
-test('a completed subagent is recorded by call id with the model its session ran on', async () => {
-  const { hooks } = await load();
-  await hooks['session.context'](request('ses_child', LUNA));
-  const before = rows().length;
-  const result = { sessionID: 'ses_child', status: 'completed', output: 'PRIVATE_OUTPUT\nResult: done\nVerified: node --test' };
-  await hooks['tool.execute.after']({ tool: 'subagent', sessionID: 'parent', id: 'call-2', status: 'completed',
-    input: { agent: 'leo-cheap', description: 'd', prompt: 'PRIVATE_BRIEF' },
-    result: { output: result, content: [], metadata: { sessionID: 'ses_child', status: 'completed' } } });
-  assert.equal(rows().length, before + 1);
-  const row = rows().at(-1);
-  assert.equal(row.call_id, 'call-2');
-  assert.equal(row.agent, 'leo-cheap');
-  assert.equal(row.agent_id, 'ses_child');
-  assert.equal(row.effective_model, 'openai/gpt-5.6-luna');
-  assert.equal(row.outcome, 'done');
-  assert.equal(row.verified, true);
-  const raw = readFileSync(join(storage, 'dispatch.jsonl'), 'utf8');
-  assert.equal(raw.includes('PRIVATE_OUTPUT') || raw.includes('PRIVATE_BRIEF'), false);
-});
-
-test('a background launch and a failed call record nothing', async () => {
-  const { hooks } = await load();
-  const before = rows().length;
-  await hooks['tool.execute.after']({ tool: 'subagent', sessionID: 'parent', id: 'call-3', status: 'completed',
-    input: { agent: 'leo-cheap' }, result: { output: { sessionID: 'ses_bg', status: 'running', output: 'working' } } });
-  await hooks['tool.execute.after']({ tool: 'subagent', sessionID: 'parent', id: 'call-4', status: 'error',
-    input: { agent: 'leo-cheap' }, error: new Error('Unknown agent') });
-  assert.equal(rows().length, before);
 });
 
 test('setup registers the skills and keeps one OpenCode already found under that id', async () => {

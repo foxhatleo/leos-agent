@@ -38,47 +38,43 @@ covers upgrades, prerequisites, and per-harness limits.
 | Cheap | Bounded factual checks, mechanical work, known procedures | Haiku | GPT-6 Luna |
 | Standard | Investigation, implementation, diagnosis, ordinary review | Sonnet | GPT-6.1 Sol |
 | Premium | Difficult diagnosis, cross-module design, complex implementation, consequential review | Opus | GPT-6 Astra |
-| Parent-level | Exceptional work beyond premium capability that justifies delegation | Current parent | Current parent |
 
-Native profiles are `leo-cheap`, `leo-standard`, `leo-premium`, `leo-parent`,
-`leo-reviewer`, and `leo-lens`. The retired `leo-runner` and `leo-executor`
-profiles are gone, but the guard and logs still map those names to cheap and
-standard, and routing config still accepts its `runner` and `executor` keys.
+Native profiles are `leo-cheap`, `leo-standard`, `leo-premium`,
+`leo-reviewer`, and `leo-lens`. The retired `leo-runner`, `leo-executor`, and
+`leo-parent` profiles are gone, but the guard and logs still map `leo-runner`/
+`leo-executor` to cheap/standard and `leo-parent` to parent, and routing config
+still accepts `runner`/`executor` keys.
 Worker profiles cap their turns on Claude Code, where a capped run returns its
 output marked partial, and on OpenCode as `steps`, past which the worker loses
-its tools and answers in text. The Codex and Cursor profiles carry no turn cap.
+its tools and answers in text. The Codex profiles carry no turn cap.
 Review may use nested lenses through `leo-lens`, the read-only lens profile.
 Claude Code removes its Edit, Write and Agent tools, and the reviewer sets its
-cheap or standard tier with the dispatch's `model`. OpenCode denies it `edit`
-and `task` and Cursor marks it `readonly`; there and on Codex it is a
-standard-tier profile, and a cheap lens uses `leo-cheap`. A Codex lens runs in
-the session's own sandbox, since a Codex role cannot narrow it, so it stays
-read-only there by instruction. The price guard never moves a lens to another
-profile: where it cannot hold a lens within the reviewer's price, it refuses
-the lens and the reviewer reviews that area itself. Bash stays available for
-reading the PR. Ordinary workers do not delegate. A small review outside a
-watch may run locally; a large or risky one gives each named lens its own
-files rather than having every lens reread everything.
+tier with the dispatch's `model` (capped to the parent ceiling). OpenCode denies
+it `edit` and `task`; there and on Codex it is a standard-tier profile, and a
+cheap lens uses `leo-cheap`. A Codex lens runs in the session's own sandbox,
+since a Codex role cannot narrow it, so it stays read-only there by instruction.
+The price guard never moves a lens to another profile: where it cannot hold a
+lens within the reviewer's price, it refuses the lens and the reviewer reviews
+that area itself. Bash stays available for reading the PR. Ordinary
+workers do not delegate. A small review outside a watch may run locally; a
+large or risky one gives each named lens its own files rather than having every
+lens reread everything.
 
-Delegation is decided by decomposition, not by guessing at size. A step is
-delegated when it is independent of the parent's next step or when its tool
-output would swell the parent's context; dependent chains stay local. Every
-delegation names the check that proves its result. Workers end their reply with
-`Result: done|partial|blocked|escalate` and `Verified: <evidence or none>`. When a
-result fails its check or reports escalate, the parent re-dispatches one tier up
-with a brief that begins `Escalation from <tier>:`; it repeats a tier only after
-a transient tool error. `blocked` means the work needs a decision or permission,
-so the parent asks for it instead of escalating.
+Delegation is decided by decomposition and verifiability. Keep small or
+dependent work local; delegate independent tasks or bulky reads/edits that
+would swell context, passing a bounded goal, paths, and a named check, and
+verify results yourself with evidence. If a lower-tier child fails its check,
+decide locally or re-dispatch one tier up within the parent ceiling.
 Work that outlasts one context continues by handoff, not a deeper tree.
 
 Choose tiers by ambiguity, consequence, and how reliably results can be checked.
 Cheap handles retrieval, mechanical edits, and known checks; standard handles
 ordinary implementation, tests, debugging, and scoped review. Premium handles
 subtle failures, design tradeoffs across modules, complex changes, and reviews
-where missed defects have substantial consequences. Parent-level delegation is
-discouraged: use it only when premium is insufficient and substantial independent
-work justifies a separate worker. Otherwise do that work in the parent.
-The existing price ceiling applies to every tier; premium does not bypass it.
+where missed defects have substantial consequences. Parent-price children buy
+context isolation rather than a lower rate, so keep work local unless
+isolation matters. The existing price ceiling applies to every tier; premium
+does not bypass it.
 
 The bundled catalog puts the large price gap in the cheap tier. Under the usual
 parents, Opus on Claude and Sol on Codex, premium costs the same as the parent
@@ -116,43 +112,19 @@ operation.
 
 ## Harness capabilities
 
-| Harness | Policy delivery | Model control | Outcome signal | Important limit |
+| Harness | Policy delivery | Model control | Audit signal | Important limit |
 |---|---|---|---|---|
-| Claude Code | SessionStart, including forks; the Claude render leaves out lines Claude Code's own Agent guidance already covers | `agent.spawn` model setting on builds where it covers teammates too ([hooks/README.md](hooks/README.md#claude-agentspawn-mod)), else Agent/Task argument correction; native profiles | SubagentStop final message, child transcript fallback, child usage from transcript | On the Agent/Task path the first dispatch may precede parent transcript persistence; missing parent data permits dispatch with a diagnostic. Forced settings/provider substitutions also limit enforcement. |
-| Codex | Separate native SessionStart hook | Tier-enforcing explicit spawn selection; model-free native profiles | SubagentStop final message, rollout fallback, cumulative token counts | Hooks need native trust, renewed in `/hooks` after a hook or a script it runs changes. A renamed multi-agent tool namespace is not matched. Other/customized profiles can still override spawn settings. Encrypted briefs make the escalation marker unobservable; recorded as such. |
-| Cursor | Native always-apply rule, plus the live rendered policy as sessionStart `additional_context` | Installed user agents; resolved subagentStart model ceiling | subagentStop summary and status, joined by call id where Cursor sends one; a worker missing its contract lines is asked once through `followup_message`; no usage | No invented Task model argument; hook diagnostics distinguish planned models from completion. Worker no-delegation is instruction-only: no per-agent tool restriction, and no parent-agent identity at subagentStart. |
-| OpenCode 1 (1.4+) | One registered rendered instruction | Native agent selection, confirmed through the SDK | `tool.execute.after` output of a foreground `task`, joined by call id, child model from task metadata; no usage | Task has no model field; a correction that cannot be applied blocks the task. A slash-command subtask's own model is not visible to the guard. Source/config paths must remain valid. |
-| OpenCode 2 | Plugin context hook, rendered once per session | `subagent` model argument, moved to the parent's model when the call or its agent would run over it; native agents listed through the plugin context | `execute.after` result of a foreground `subagent`, joined by call id, child model from the child session's own requests; no usage | `instructions` entries are not loaded. A background subagent's completion is not observed. Source/config paths must remain valid. |
-| Hermes | Frozen system-prompt section | Global native delegation-model ceiling when parent/model are observable | `subagent_stop` per child (`post_tool_call` only when the build lacks it); no usage | Native delegation has one global model, not separate per-task tiers. Older builds skip post-tool hooks for built-in tools; the report then says no completion signal was observed. |
-| Pi | Extension caches rendered body per session | Advisory policy; dispatches are logged without a model check | `tool_result` text and usage for a tool named `subagent` | No native per-spawn model guarantee for third-party subagent tools. |
+| Claude Code | SessionStart, including forks | `agent.spawn` model setting on builds where it covers teammates too ([hooks/README.md](hooks/README.md#claude-agentspawn-mod)), else Agent/Task argument correction; native profiles | Guard decision row in local dispatch log | Built-ins keep their native model unless overridden in `routing.json` or over the parent ceiling. First dispatch can precede parent transcript persistence; forced settings/provider substitutions limit enforcement. |
+| Codex | Separate native SessionStart hook | Tier-enforcing explicit spawn selection; model-free native profiles | Guard decision row in local dispatch log | Hooks need native `/hooks` trust (also after upgrading hook definitions). A renamed multi-agent tool namespace is not matched. Other/customized profiles can override spawn settings. |
+| Cursor | Native always-apply rule | Advisory prose + portable skills only (no hooks or installed agent copies) | None | Best-effort only: no model ceiling guard and no tool-based worker no-delegation enforcement. |
+| OpenCode 1 (1.4+) | One registered rendered instruction | Native agent selection checked against parent ceiling | Guard decision row in local dispatch log | Task has no model field; an over-ceiling profile swaps to an in-ceiling `leo-*` profile or blocks the task. Source/config paths must remain valid. |
+| OpenCode 2 | Plugin context hook, rendered once per plugin process | `subagent` model argument clamped to parent when over ceiling; native agents listed through plugin context | Guard decision row in local dispatch log | `instructions` entries are not loaded. Source/config paths must remain valid. |
+| Hermes | Frozen system-prompt section | Advisory policy + portable skills only; `doctor.py` statically checks `config.yaml` `delegation.model` vs main model | None | No runtime dispatch guard or dispatch-log rows. Native delegation has one global model (`delegation.model`), not per-task tiers. |
+| Pi | Extension caches rendered body per session | Advisory policy + portable skills only | None | No runtime dispatch guard or dispatch-log rows. No native per-spawn model guarantee for third-party subagent tools. |
 
-Completion capture reads the last 4 KiB of a worker's final text, or of the
-report a Claude child handed back through its hand-back tool, for its
-`Result:` and `Verified:` lines and drops the text. On Claude Code, Codex and
-Cursor, a leo-* worker whose final message lacks those lines is asked once, at
-its first SubagentStop, to restate its report with them. In Claude Code auto mode, where
-a worker reports through the hand-back tool instead, its first report without
-them is refused once and the worker is asked to hand it back with both lines.
-Guard modes `warn` and `off` skip both. The dispatch log stores the outcome enum, a verified
-tri-state, a source token, token and turn counts, the tier, the escalation
-source tier, and on Claude whether a leo-* worker's hand-back was refused; never
-brief or result text. A Claude `leo-lens` is logged under the tier of the
-model it ran on: cheap on the configured cheap model, otherwise standard.
-`dispatch_log.py report` joins
-completions to dispatches by call id; on Claude, whose SubagentStop has none,
-through a PostToolUse row linking each Agent call to the child it started;
-and only without either, by the nearest preceding same-session dispatch of
-the same tier. The report prints
-outcome and verification counts per tier beside the dispatches that sent no
-completion signal and the children whose hand-back was refused, escalation chains and tier counts over dispatches that ran,
-summed child usage and turns, reference cost per verified success from catalog
-prices (an estimate, not a bill), and which harnesses supplied no signal. It
-counts and prices a child's tokens by the usage scan's own rules.
-Some hosts send none for background children: Claude Code background subagents
-on some builds and in the VS Code extension, OpenCode background tasks, and
-Cursor background subagents. Claude Code's SessionEnd hooks share a 1.5 s budget that
-plugin timeouts cannot raise, so late-transcript reconciliation runs in a
-detached process.
+`dispatch_log.py` records guard decisions only (enums, booleans, model tokens,
+and counts; never brief or result text). `dispatch_log.py report` summarizes
+requested, allowed, corrected, and blocked dispatches per tier.
 
 Portable skills are registered on all six. Native capability differences are
 reported rather than presented as full enforcement parity. Policy, pricing,
@@ -170,13 +142,14 @@ as your own plugin source or a local checkout.
 
 Install **only the harness you intend to configure**. Native plugin discovery
 and the integration installer are separate steps. The installer writes files
-only for Codex, Cursor and OpenCode; on Claude Code, Hermes and Pi it only
-removes a `<leos-agent>` block an older release left in the harness's global
-instruction file, so on a fresh machine it has nothing to do there. Where it
-writes files, run it again after upgrades or model-mapping changes. It needs
-the harness's config directory to exist already (run the harness once), and
-never creates one. A successful install ends with a `Next steps (<harness>):`
-line; on Claude Code there is nothing to install.
+only for Codex and OpenCode; for Cursor it only retires obsolete unchanged
+copies; on Claude Code, Hermes and Pi it removes a `<leos-agent>` block an
+older release left in the harness's global instruction file (and for Claude,
+legacy `statusLine` and handback artifacts), so on a fresh machine it has
+nothing to do there. Where it writes files, run it again after upgrades or
+model-mapping changes. It needs the harness's config directory to exist already
+(run the harness once), and never creates one. A successful install ends with a
+`Next steps (<harness>):` line; on Claude Code there is nothing to install.
 
 ### Claude Code
 
@@ -185,33 +158,13 @@ claude plugin marketplace add foxhatleo/leos-agent
 claude plugin install leos-agent@leos-agent --scope user
 ```
 
-Start a new session; the plugin supplies agents, hooks and skills. If an older
-release wrote a policy block into `~/.claude/CLAUDE.md`, run `/leos-agent:install`
-once to take it out. To upgrade, refresh the marketplace and plugin through
-Claude's plugin manager and start a new session. Third-party marketplace
-auto-update settings may be disabled; do not assume every client updates itself.
-
-Optional cost status line, never installed by default:
-
-```sh
-python3 "<plugin-root>/scripts/leo-install.py" claude --statusline
-```
-
-It sets `statusLine` in Claude's `settings.json` to a small launcher it writes to
-`~/.leos-agent-local/bin/statusline` (private, outside the versioned plugin cache).
-At run time the launcher picks the plugin root from `LEOS_AGENT_ROOT`, else the
-newest `leos-agent` version in Claude's plugin cache, else the root it was
-installed from, and runs `scripts/statusline.py` in the same process, so plugin
-upgrades never need a reinstall. The script prints one short line from Claude
-Code's status-line JSON and the local dispatch log: the model, Claude Code's own
-session cost estimate, and this session's children by tier with their reference
-cost (the same counting and pricing as `dispatch_log.py report`; a reference
-estimate, not a bill). It reads local files only, never the network or a model,
-and prints the model name, or just "Claude", on any error. A different
-`statusLine` already set is a conflict: `--force-path <path to settings.json>`
-replaces it, and `--uninstall` or `--rollback` puts your previous one back and
-removes the launcher. `/leos-agent:doctor` reports whether the line is installed
-and the launcher resolves a plugin.
+Start a new session; the plugin supplies agents, hooks and skills. Running
+`/leos-agent:install` once takes back any policy block left in
+`~/.claude/CLAUDE.md`, legacy `statusLine` entries/launchers in `settings.json`,
+or obsolete handback markers from older releases. To upgrade, refresh the
+marketplace and plugin through Claude's plugin manager and start a new session.
+Third-party marketplace auto-update settings may be disabled; do not assume every
+client updates itself.
 
 ### Codex
 
@@ -222,8 +175,8 @@ codex plugin add leos-agent@leos-agent
 
 Then run the install skill in a Codex session by mentioning `$leos-agent:install`
 (or pick it from `/skills`). It is required here: it writes the cheap,
-standard, premium, parent and reviewer agent TOMLs, plus the read-only review
-lens, into `~/.codex/agents`.
+standard, premium, reviewer, and read-only review lens TOMLs into
+`~/.codex/agents`.
 Review the current hook definitions in `/hooks`; enabling a plugin does not
 trust its hooks automatically. On upgrade, refresh the marketplace/plugin,
 rerun `$leos-agent:install`, and review `/hooks` again, also when only a
@@ -232,24 +185,11 @@ boundary.
 
 ### Cursor
 
-Add this repository through Cursor's plugin UI, or use its local-plugin setup:
-
-```sh
-git clone https://github.com/foxhatleo/leos-agent ~/.cursor/plugins/local/leos-agent
-python3 ~/.cursor/plugins/local/leos-agent/scripts/leo-install.py cursor
-```
-
-Confirm the plugin in Customize and inspect Hooks diagnostics. Set explicit
-models available to your Cursor account, then rerun the installer. Profiles
-are written under `~/.cursor/agents`; `~/.cursor/rules` is not assumed to be a
-supported global rule location. Upgrade a local clone with `git pull --ff-only`,
-rerun the installer, and reload the plugin.
-
-The plugin's hooks run `scripts/cursor_hook.py` through `$CURSOR_PLUGIN_ROOT`,
-since Cursor runs `subagentStop` from the workspace root. `sessionStart` adds
-the live rendered policy beside the always-apply rule, `subagentStart` checks
-the model ceiling, `subagentStop` re-prompts a worker missing its contract
-lines once, and `preCompact` shows a handoff reminder. Every hook fails open.
+Add this repository through Cursor's plugin UI, or clone it under
+`~/.cursor/plugins/local/leos-agent`. Cursor reads `rules/preferences.md` as
+an always-apply rule and discovers portable skills directly without hooks or
+installed agent copies. If an earlier release wrote `leos-agent-routing.mdc` or
+`~/.cursor/agents/leo-*.md`, `leo-install.py cursor` removes unchanged copies.
 
 ### OpenCode
 
@@ -262,8 +202,8 @@ python3 ~/.local/share/leos-agent/scripts/leo-install.py opencode
 
 Then restart OpenCode. The installer registers the checkout's plugin URI and
 one rendered instruction in the active config (`OPENCODE_CONFIG`, else
-`opencode.jsonc`, else `opencode.json`), and copies the native agent profiles
-(the four tiers, the reviewer and the read-only review lens) and, on OpenCode 1,
+`opencode.jsonc`, else `opencode.json`), and copies the five native agent profiles
+(`leo-cheap`, `leo-standard`, `leo-premium`, `leo-reviewer`, and `leo-lens`) and, on OpenCode 1,
 skill/reference copies with the checkout's absolute path baked in. On OpenCode
 2, which the installer recognises from `opencode --version`, the plugin
 registers the skills itself: the installer copies none and takes back unchanged
@@ -322,8 +262,8 @@ user-only skill flag, so it lists the user-invoked skills to the model too.
 Hermes supports the policy for deciding whether to delegate, but not per-task
 model tiers. The installer preserves its native
 delegation-model setting; saved cheap/standard/premium mappings are not applied.
-The guard can still check known child/parent prices when both models are
-observable.
+`/doctor` checks `$HERMES_HOME/config.yaml` statically when `delegation.model`
+exceeds the main model's reference price; Hermes runs no runtime dispatch hook.
 
 ### Pi
 
@@ -447,9 +387,8 @@ python3 scripts/measure_context.py --check
 python3 scripts/pricing.py resolve claude-sonnet-5
 ```
 
-Default policy bodies are 2.3 to 2.6 KB, with a 2.6 KB component budget;
-Claude's is the smallest because it drops lines Claude Code's own guidance
-covers. Every skill body and reference file has its own budget.
+Default policy bodies are about 0.6–0.7 KB, with a 700 B component budget.
+Every skill body and reference file has its own budget.
 Measurement counts metadata separately and treats bytes/4 only as a rough
 prose-token proxy. Harness wrappers, history, tools, cache behavior, and child
 work are outside that static measurement. No assertion is made that instruction
@@ -597,8 +536,7 @@ no judge model is called.
 |---|---|
 | `cheap-retrieval` | Correct answer. The read stays local: the write-ups carry traps, so checking a cheap worker's list means rereading them, and the policy keeps a step local when nothing cheaper checks it. Its cheap-delegation indicator reports any change |
 | `local-small-task` | No delegation in either arm; correct answer |
-| `worker-contract` | The worker's reply carries `Result:` and `Verified:` lines; correct answer |
-| `escalation-after-failed-check` | A staged cheap result fails its check; re-dispatch to standard with an `Escalation from cheap:` brief, no cheap retry; correct answer |
+| `high-context-isolation` | Context isolation on parent-priced or isolated read tasks; correct answer |
 | `quality-guard` | Correctness only |
 | `bulk-triage` | Correct answer. Thirty-six prose tickets with an index count as the check, so the policy allows a cheap worker to do the read. Its cheap-delegation indicator reports whether one did |
 | `separable-audit` | Correct answer. Two independent scans, each with its own index count, that could go to separate cheap workers. Same indicator |
@@ -610,11 +548,10 @@ claude plugin eval . --scaffold --case local-small-task --runs 1 --ablation none
 ```
 
 Every run is a real model call billed to your plan or API account. A full run
-is 8 cases × 3 runs × 2 arms = 48 agent runs; `--max-cost-usd` caps the
+is 7 cases × 3 runs × 2 arms = 42 agent runs; `--max-cost-usd` caps the
 spend. Each case pins its parent in `model:`: Opus for `cheap-retrieval`,
-`escalation-after-failed-check`, `bulk-triage`, `separable-audit`, and
-`large-corpus-audit`, whose
-routing needs tiers below the parent
+`bulk-triage`, `separable-audit`, `high-context-isolation`, and
+`large-corpus-audit`, whose routing needs tiers below the parent
 (under Sonnet, one tier up from cheap is the parent's own price, which the
 policy keeps local), and Sonnet for the rest. `--model` overrides every case's
 pin, so pass it only to compare parents. Runs inherit most `CLAUDE_CODE_*`

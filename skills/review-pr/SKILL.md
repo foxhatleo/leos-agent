@@ -24,8 +24,7 @@ may be reviewed locally by following `reference/procedure.md`; otherwise
 delegate to **leo-reviewer** and wait for its result. Delegate with fresh
 context (Codex: `fork_turns="none"`), capped to the parent: standard tier,
 premium for a consequential PR (auth, security, data migration, money, or the
-user says so) or after `Result: escalate`. Do not preload the procedure or
-diff here.
+user says so). Do not preload the procedure or diff here.
 
 Brief: PR number, OWNER/REPO, repository directory, focus hints, absolute
 plugin root, `<plugin-root>/skills/review-pr/reference/procedure.md`, `round`

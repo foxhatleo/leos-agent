@@ -1065,6 +1065,16 @@ class TestOpenCodeTurnCapUpgrade(InstallerCase):
         self.assertEqual(results[self.label(agent)].status, "conflict")
         self.assertEqual(agent.read_text(), edited)
 
+    def test_non_utf8_bytes_at_a_managed_path_are_a_conflict_until_forced(self):
+        agent = self.cfg("opencode") / "agents" / "leo-cheap.md"
+        agent.parent.mkdir(parents=True, exist_ok=True)
+        agent.write_bytes(b"\xff\xfe\x00binary")
+        results = self.by_target(self.run_harness("opencode"))
+        self.assertEqual(results[self.label(agent)].status, "conflict")
+        self.assertEqual(agent.read_bytes(), b"\xff\xfe\x00binary")
+        self.assertClean(self.run_harness("opencode", force=[str(agent)]), "forced overwrite")
+        self.assertIn("Managed by leos-agent", agent.read_text())
+
 
 class TestOpenCodeRoutingRule(InstallerCase):
     """`instructions` reads preferences.md UN-rendered, so without this file a
@@ -1143,68 +1153,15 @@ class TestCursorRoutingRule(InstallerCase):
     def rule_path(self):
         return self.cfg("cursor") / "rules" / "leos-agent-routing.mdc"
 
-    def write_config(self, body):
-        local = self.home / ".leos-agent-local"
-        local.mkdir(parents=True, exist_ok=True)
-        (local / "routing.json").write_text(body, encoding="utf-8")
-
-    def test_unconfigured_profiles_omit_the_model_key(self):
-        """"inherit" is Claude Code frontmatter, not a model Cursor resolves.
-        Writing it claimed a routing decision no harness was making."""
-        results = self.run_harness("cursor")
-        self.assertClean(results, "install")
-        self.assertFalse(self.rule_path().exists())
-        frontmatter = (self.cfg("cursor") / "agents/leo-cheap.md").read_text().split("---", 2)[1]
-        self.assertNotIn("model:", frontmatter)
-        self.assertNotIn("inherit", frontmatter)
-
-    def test_cursor_copies_carry_the_no_delegation_instruction(self):
-        """Cursor has no per-agent tool restriction and subagentStart does not
-        report the parent's agent type, so the worker body is the only carrier."""
-        self.run_harness("cursor")
-        worker = (self.cfg("cursor") / "agents/leo-cheap.md").read_text()
-        self.assertIn("do not spawn further agents", worker.lower())
-        reviewer = (self.cfg("cursor") / "agents/leo-reviewer.md").read_text()
-        self.assertIn("delegate bounded specialist lenses", reviewer)
-
-    def test_the_review_lens_is_marked_readonly_and_round_trips(self):
-        """`readonly: true` is the agent frontmatter Cursor's own plugin
-        templates use; no other profile gets it."""
-        self.write_config('{"cursor": {"standard": "provider/standard-model"}}')
-        self.assertClean(self.run_harness("cursor"), "install")
-        lens = self.cfg("cursor") / "agents/leo-lens.md"
-        fields = lens.read_text().split("---", 2)[1]
-        self.assertIn("\nreadonly: true\n", fields)
-        self.assertIn('\nmodel: "provider/standard-model"\n', fields)
-        for name in self.installer.CODEX_AGENTS:
-            if name != "leo-lens":
-                with self.subTest(agent=name):
-                    self.assertNotIn("readonly", (self.cfg("cursor") / f"agents/{name}.md").read_text().split("---", 2)[1])
-        self.assertFalse(any(r.changed for r in self.run_harness("cursor")))
-        self.assertClean(self.run_harness("cursor", uninstall=True), "uninstall")
-        self.assertFalse(lens.exists())
-
-    def test_a_users_own_leo_lens_is_never_taken_over(self):
-        lens = self.cfg("cursor") / "agents/leo-lens.md"
-        lens.parent.mkdir(parents=True)
-        mine = "---\nname: leo-lens\ndescription: my lens\n---\nmine\n"
-        lens.write_text(mine)
-        results = self.by_target(self.run_harness("cursor"))
-        self.assertEqual(results[self.label(lens)].status, "conflict")
-        # The transaction writes nothing until the user moves their file.
-        self.assertFalse((self.cfg("cursor") / "agents/leo-cheap.md").exists())
-        self.assertEqual(lens.read_text(), mine)
-        self.assertEqual(self.by_target(self.run_harness("cursor", uninstall=True))[self.label(lens)].status, "preserved")
-        self.assertEqual(lens.read_text(), mine)
-
-    def test_configured_profiles_round_trip_and_keep_provider_identifiers(self):
-        self.write_config('{"cursor": {"runner": "provider/cheap-model"}}')
-        self.run_harness("cursor")
-        profile = self.cfg("cursor") / "agents/leo-cheap.md"
-        self.assertIn('model: "provider/cheap-model"', profile.read_text())
-        self.assertFalse(any(r.changed for r in self.run_harness("cursor")))
-        self.run_harness("cursor", uninstall=True)
-        self.assertFalse(profile.exists())
+    def test_clean_install_writes_nothing_and_missing_dir_is_not_an_error(self):
+        shutil.rmtree(self.cfg("cursor"))
+        self.assertClean(self.run_harness("cursor"), "missing dir")
+        self.assertFalse(self.cfg("cursor").exists())
+        self.cfg("cursor").mkdir()
+        before = tree(self.home)
+        self.assertClean(self.run_harness("cursor"), "clean install")
+        self.assertClean(self.run_harness("cursor", uninstall=True), "clean uninstall")
+        self.assertEqual(tree(self.home), before)
 
     def test_obsolete_rule_goes_only_when_unchanged(self):
         """The rule a pre-v12 release wrote never loaded. An unchanged copy
@@ -1223,6 +1180,43 @@ class TestCursorRoutingRule(InstallerCase):
             results = self.by_target(self.run_harness("cursor"))
             self.assertEqual(results[self.label(rule)].status, "preserved")
             self.assertEqual(rule.read_text(), text)
+
+    def test_obsolete_cursor_agents_are_retired_when_unchanged_and_edited_ones_stay(self):
+        agents = self.cfg("cursor") / "agents"
+        agents.mkdir(parents=True)
+        cheap = agents / "leo-cheap.md"
+        cheap_bytes = b"---\n# Managed by leos-agent.\nname: leo-cheap\n---\nbody\n"
+        cheap.write_bytes(cheap_bytes)
+        parent = agents / "leo-parent.md"
+        parent.write_bytes((FIXTURES / "cursor" / "agents" / "leo-parent.md").read_bytes())
+        edited = agents / "leo-standard.md"
+        edited.write_text("---\n# Managed by leos-agent.\nname: leo-standard\n---\nuser tweak\n")
+        foreign = agents / "leo-lens.md"
+        foreign.write_text("---\nname: leo-lens\n---\nmy own lens\n")
+
+        receipt_path = self.cfg("cursor") / "leos-agent-paths.json"
+        receipt_path.write_text(json.dumps({
+            "schema": 1,
+            "files": {
+                "agents/leo-cheap.md": hashlib.sha256(cheap_bytes).hexdigest(),
+            },
+        }))
+
+        results = self.by_target(self.run_harness("cursor"))
+        self.assertEqual(results[self.label(cheap)].status, "removed")
+        self.assertEqual(results[self.label(parent)].status, "removed")
+        self.assertEqual(results[self.label(edited)].status, "preserved")
+        self.assertEqual(results[self.label(foreign)].status, "preserved")
+        self.assertFalse(cheap.exists())
+        self.assertFalse(parent.exists())
+        self.assertTrue(edited.is_file())
+        self.assertTrue(foreign.is_file())
+        # Receipt stays while preserved files still exist, then goes once clear.
+        self.assertTrue(receipt_path.is_file())
+        edited.unlink()
+        foreign.unlink()
+        self.assertClean(self.run_harness("cursor"), "final cleanup")
+        self.assertFalse(receipt_path.exists())
 
 
 class TestLegacyBlockMigration(InstallerCase):
@@ -1266,8 +1260,10 @@ class TestLegacyBlockMigration(InstallerCase):
         [result] = self.run_harness("claude")
         self.assertEqual(result.status, "migrated", result.detail)
         self.assertEqual(target.read_text(encoding="utf-8"), "# Mine\n")
+        (self.home / ".config" / "opencode").mkdir(parents=True)
+        self.assertTrue(any(r.failed for r in self.run_harness("opencode")), "opencode renders models from it")
         (self.home / ".cursor").mkdir()
-        self.assertTrue(any(r.failed for r in self.run_harness("cursor")), "cursor renders models from it")
+        self.assertFalse(any(r.failed for r in self.run_harness("cursor")), "cursor retirement does not fail on bad config")
 
     def test_file_holding_only_a_block_is_deleted(self):
         target = self.seed(self.LEGACY)
@@ -1508,8 +1504,9 @@ class TestUpgradeFromRelease(unittest.TestCase):
         self.assertEqual(tree(home, skip=()), before)
 
 
-class TestClaudeStatusline(InstallerCase):
-    """The cost status line is written only on request and always taken back."""
+class TestClaudeLegacyCleanup(InstallerCase):
+    """Legacy statusLine entries, launcher shims, and obsolete handback markers
+    are migrated away automatically without installing a new statusLine."""
 
     harnesses = ("claude",)
     MINE = '{"type": "command", "command": "my-line"}'
@@ -1517,166 +1514,180 @@ class TestClaudeStatusline(InstallerCase):
     def settings(self):
         return self.cfg("claude") / "settings.json"
 
-    def install(self, **options):
-        return self.run_harness("claude", statusline=True, **options)
+    def receipt(self):
+        return self.cfg("claude") / "leos-agent-paths.json"
 
-    def by_name(self, results):
-        return next(r for r in results if r.target.endswith("settings.json"))
-
-    def written(self):
-        return json.loads(self.settings().read_text())["statusLine"]
+    def by_name(self, results, suffix="settings.json"):
+        return next(r for r in results if r.target.endswith(suffix))
 
     def shim(self):
         return self.home / ".leos-agent-local" / "bin" / "statusline"
 
-    def test_a_plain_install_never_touches_settings(self):
+    def legacy_value(self):
+        return {"type": "command", "command": f"python3 {self.shim()}"}
+
+    def seed_legacy_statusline(self, *, settings_text, had_prior=False, prior=None,
+                               prior_text=None, created_file=False, shim_bytes=b"#!/usr/bin/env python3\n# old shim\n"):
+        self.settings().write_text(settings_text, encoding="utf-8")
+        shim_path = self.shim()
+        shim_path.parent.mkdir(parents=True, exist_ok=True)
+        shim_path.write_bytes(shim_bytes)
+        record = {
+            "value": self.legacy_value(),
+            "had_prior": had_prior,
+            "created_file": created_file,
+            "shim": str(shim_path),
+            "shim_sha256": hashlib.sha256(shim_bytes).hexdigest(),
+        }
+        if had_prior:
+            record["prior"] = prior
+            if prior_text is not None:
+                record["prior_text"] = prior_text
+        self.receipt().write_text(json.dumps({"schema": 1, "statusline": record}, indent=2) + "\n")
+        return record
+
+    def test_a_plain_install_never_touches_settings_or_writes_a_receipt(self):
         text = f'{{"model": "opus", "statusLine": {self.MINE}}}\n'
         self.settings().write_text(text)
         before = tree(self.home)
         self.assertClean(self.run_harness("claude"))
         self.assertClean(self.run_harness("claude", uninstall=True))
         self.assertEqual(tree(self.home), before)
+        self.assertFalse(self.receipt().exists())
 
-    def test_the_flag_creates_the_setting_and_uninstall_deletes_a_file_it_created(self):
-        before = tree(self.home)
-        results = self.install()
-        self.assertClean(results)
-        self.assertEqual(self.by_name(results).status, "created")
-        value = self.written()
-        self.assertEqual(value["type"], "command")
-        # The setting names the stable launcher, never a versioned plugin path.
-        self.assertEqual(value["command"], f"python3 {self.shim()}")
-        self.assertEqual(self.shim().stat().st_mode & 0o777, 0o700)
-        self.assertEqual(self.shim().parent.stat().st_mode & 0o777, 0o700)
-        text = self.shim().read_text()
-        self.assertIn(f"FALLBACK = {json.dumps(str(ROOT))}", text)
-        self.assertIn(f"CONFIG = {json.dumps(str(self.cfg('claude')))}", text)
-        self.assertEqual({r.status for r in self.install() if r.target.endswith(("settings.json", "statusline"))},
-            {"unchanged"})
-        self.assertClean(self.run_harness("claude", uninstall=True))
-        self.assertEqual(tree(self.home), before)
-        self.assertFalse(self.shim().exists())
-
-    def test_it_preserves_comments_and_other_settings_and_uninstall_restores_the_bytes(self):
-        original = '{\n  "model": "opus", // keep me\n  "env": {"A": "1"}\n}\n'
-        self.settings().write_text(original)
-        self.assertClean(self.install())
-        text = self.settings().read_text()
-        self.assertIn("// keep me", text)
-        from jsonc_edit import clean
-        self.assertEqual(json.loads(clean(text))["env"], {"A": "1"})
-        self.assertClean(self.run_harness("claude", uninstall=True))
-        self.assertEqual(self.settings().read_text(), original)
-
-    def test_a_different_statusline_is_a_conflict_until_force_names_the_file(self):
-        original = f'{{\n  "statusLine":   {self.MINE}\n}}\n'
-        self.settings().write_text(original)
-        before = tree(self.home)
-        for force in (False, [], [str(self.cfg("claude") / "CLAUDE.md")]):
-            with self.subTest(force=force):
-                result = self.by_name(self.install(force=force))
-                self.assertEqual(result.status, "conflict")
-                self.assertIn("--force", result.detail)
-                self.assertEqual(tree(self.home), before)
-        self.assertEqual(self.by_name(self.install(force=[str(self.settings())])).status, "updated")
-        self.assertIn("bin/statusline", self.written()["command"])
-        receipt = json.loads((self.cfg("claude") / "leos-agent-paths.json").read_text())
-        self.assertEqual(receipt["statusline"]["prior"], json.loads(self.MINE))
-        # Uninstall puts the user's own line back, byte for byte.
-        self.assertClean(self.run_harness("claude", uninstall=True))
-        self.assertEqual(self.settings().read_text(), original)
-        self.assertFalse((self.cfg("claude") / "leos-agent-paths.json").exists())
-
-    def test_a_statusline_the_user_changed_after_install_is_preserved_on_uninstall(self):
-        self.assertClean(self.install())
-        self.settings().write_text(f'{{"statusLine": {self.MINE}}}\n')
-        result = self.by_name(self.run_harness("claude", uninstall=True))
-        self.assertEqual(result.status, "preserved")
-        self.assertEqual(self.written(), json.loads(self.MINE))
-
-    def test_an_upgrade_moves_only_the_launchers_fallback_never_the_setting(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            old = plugin_copy(Path(tmp) / "old")
-            self.assertClean(self.run_harness("claude", root=old, statusline=True))
-            setting = self.settings().read_text()
-            self.assertIn(json.dumps(str(old)), self.shim().read_text())
-            stale = {r.target: r.status for r in self.run_harness("claude", statusline=True, check=True, writes=False)}
-            self.assertEqual(stale[self.label(self.settings())], "unchanged")
-            self.assertEqual(stale["~/.leos-agent-local/bin/statusline"], "updated")
-            self.assertClean(self.install())
-            self.assertIn(json.dumps(str(ROOT)), self.shim().read_text())
-            self.assertEqual(self.settings().read_text(), setting)
-            self.assertEqual(json.loads((self.cfg("claude") / "leos-agent-paths.json").read_text())
-                ["statusline"]["created_file"], True)
-
-    def test_a_foreign_file_at_the_launchers_path_is_a_conflict_and_survives_uninstall(self):
-        self.shim().parent.mkdir(parents=True)
-        self.shim().write_text("#!/bin/sh\necho mine\n")
-        before = tree(self.home, skip=())
-        results = self.install()
-        self.assertEqual({r.target: r.status for r in results}["~/.leos-agent-local/bin/statusline"], "conflict")
-        self.assertEqual(tree(self.home, skip=()), before)
-        self.assertClean(self.install(force=[str(self.shim())]))
-        self.assertIn("Managed by leos-agent", self.shim().read_text())
-
-    def test_uninstall_keeps_a_launcher_the_user_replaced(self):
-        self.assertClean(self.install())
-        self.shim().write_text("#!/bin/sh\necho mine\n")
-        self.assertClean(self.run_harness("claude", uninstall=True))
-        self.assertEqual(self.shim().read_text(), "#!/bin/sh\necho mine\n")
-
-    def test_a_plain_reinstall_keeps_the_record_so_uninstall_still_works(self):
-        self.settings().write_text(f'{{"statusLine": {self.MINE}}}\n')
-        self.assertClean(self.install(force=[str(self.settings())]))
-        self.assertClean(self.run_harness("claude"))
-        self.assertClean(self.run_harness("claude", uninstall=True))
-        self.assertEqual(self.written(), json.loads(self.MINE))
-
-    def test_a_lost_receipt_does_not_leave_the_launcher_or_setting_unmanaged(self):
-        self.assertClean(self.install())
-        (self.cfg("claude") / "leos-agent-paths.json").unlink()
-        self.assertEqual(self.by_name(self.install()).status, "unchanged")
-        self.assertClean(self.run_harness("claude", uninstall=True))
-        self.assertNotIn("statusLine", json.loads(self.settings().read_text()))
-        self.assertFalse(self.shim().exists())
-
-    def test_dry_run_and_check_write_nothing_and_dry_run_shows_the_diff(self):
-        self.settings().write_text("{}\n")
-        before = tree(self.home)
-        preview = self.by_name(self.install(dry_run=True, writes=False))
-        self.assertEqual(preview.status, "updated")
-        self.assertIn("statusLine", preview.diff)
-        self.assertEqual(self.by_name(self.install(check=True, writes=False)).status, "updated")
-        self.assertEqual(tree(self.home), before)
-
-    def test_rollback_restores_settings_and_removes_the_receipt(self):
-        original = f'{{"statusLine": {self.MINE}}}\n'
-        self.settings().write_text(original)
-        before = tree(self.home)
-        cli = self.cli("claude", "--statusline", "--force", str(self.settings()))
-        self.assertEqual(cli.returncode, 0, cli.stdout + cli.stderr)
-        self.assertNotEqual(self.settings().read_text(), original)
-        undone = self.cli("claude", "--rollback")
-        self.assertEqual(undone.returncode, 0, undone.stdout + undone.stderr)
-        self.assertEqual(self.settings().read_text(), original)
-        self.assertEqual(tree(self.home), before)
-        self.assertFalse(self.shim().exists())
-
-    def test_a_missing_config_dir_or_invalid_json_is_an_error_not_a_creation(self):
-        self.settings().write_text("{not json")
-        before = tree(self.home)
-        self.assertEqual(self.by_name(self.install()).status, "error")
-        self.assertEqual(tree(self.home), before)
-        shutil.rmtree(self.cfg("claude"))
-        self.assertEqual(self.by_name(self.install()).status, "error")
-        self.assertFalse(self.cfg("claude").exists())
-
-    def test_the_flag_belongs_to_claude_installs_only(self):
-        for argv in (["codex", "--statusline"], ["claude", "--statusline", "--uninstall"],
-                     ["claude", "--statusline", "--rollback"]):
+    def test_the_statusline_flag_is_no_longer_accepted(self):
+        for argv in (["claude", "--statusline"], ["codex", "--statusline"],
+                     ["claude", "--statusline", "--uninstall"], ["claude", "--statusline", "--rollback"]):
             with self.subTest(argv=argv):
                 done = self.cli(*argv)
                 self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+
+    def test_legacy_statusline_with_created_file_is_dropped_and_dry_run_is_readonly(self):
+        self.seed_legacy_statusline(
+            settings_text=json.dumps({"statusLine": self.legacy_value()}, indent=2) + "\n",
+            created_file=True,
+        )
+        before = tree(self.home, skip=())
+        preview = self.by_name(self.run_harness("claude", dry_run=True, writes=False))
+        self.assertEqual(preview.status, "removed")
+        self.assertEqual(self.by_name(self.run_harness("claude", check=True, writes=False)).status, "removed")
+        self.assertEqual(tree(self.home, skip=()), before)
+
+        results = self.run_harness("claude")
+        self.assertClean(results)
+        self.assertEqual(self.by_name(results).status, "removed")
+        self.assertEqual(self.by_name(results, "statusline").status, "removed")
+        self.assertFalse(self.settings().exists())
+        self.assertFalse(self.shim().exists())
+        self.assertFalse(self.shim().parent.exists())
+        self.assertFalse(self.receipt().exists())
+
+        again = self.run_harness("claude")
+        self.assertClean(again)
+        self.assertFalse([r for r in again if r.changed])
+
+    def test_legacy_statusline_restores_jsonc_prior_and_rollback_undoes_migration(self):
+        original = (
+            '{\n'
+            '  "model": "opus", // keep comment\n'
+            f'  "statusLine": {json.dumps(self.legacy_value())}\n'
+            '}\n'
+        )
+        prior = json.loads(self.MINE)
+        prior_text = '{\n    "type": "command",\n    "command": "my-line"\n  }'
+        self.seed_legacy_statusline(
+            settings_text=original,
+            had_prior=True,
+            prior=prior,
+            prior_text=prior_text,
+        )
+        results = self.run_harness("claude")
+        self.assertClean(results)
+        self.assertEqual(self.by_name(results).status, "migrated")
+        after = self.settings().read_text(encoding="utf-8")
+        self.assertIn("// keep comment", after)
+        self.assertIn(prior_text, after)
+        self.assertFalse(self.shim().exists())
+        self.assertFalse(self.receipt().exists())
+
+        undone = self.cli("claude", "--rollback")
+        self.assertEqual(undone.returncode, 0, undone.stdout + undone.stderr)
+        self.assertEqual(self.settings().read_text(encoding="utf-8"), original)
+        self.assertTrue(self.shim().is_file())
+        self.assertTrue(self.receipt().is_file())
+
+    def test_edited_statusline_or_edited_or_external_shim_is_preserved(self):
+        # User modified settings.json -> keep statusLine, leave launcher alone on install;
+        # on --uninstall, remove our unchanged launcher instead of orphaning it.
+        self.seed_legacy_statusline(settings_text=f'{{"statusLine": {self.MINE}}}\n')
+        res = self.by_name(self.run_harness("claude"))
+        self.assertEqual(res.status, "preserved")
+        self.assertTrue(self.shim().is_file())
+        self.assertTrue(self.receipt().is_file())
+        uninstall_res = self.run_harness("claude", uninstall=True)
+        self.assertEqual(self.by_name(uninstall_res).status, "preserved")
+        self.assertEqual(self.by_name(uninstall_res, "statusline").status, "removed")
+        self.assertFalse(self.shim().exists())
+        self.assertFalse(self.receipt().exists())
+
+        # Edited launcher -> launcher preserved while unedited statusLine is migrated.
+        self.seed_legacy_statusline(
+            settings_text=json.dumps({"model": "opus", "statusLine": self.legacy_value()}) + "\n",
+        )
+        self.shim().write_text("#!/bin/sh\necho mine\n")
+        results = self.run_harness("claude")
+        self.assertEqual(self.by_name(results).status, "migrated")
+        self.assertEqual(self.by_name(results, "statusline").status, "preserved")
+        self.assertEqual(self.shim().read_text(), "#!/bin/sh\necho mine\n")
+
+        # Receipt naming a shim outside data_dir/bin -> refused as outside data directory.
+        outside = self.home / "my-bin" / "statusline"
+        outside.parent.mkdir(parents=True, exist_ok=True)
+        outside.write_bytes(b"#!/bin/sh\n")
+        self.settings().write_text(json.dumps({"statusLine": self.legacy_value()}) + "\n")
+        self.receipt().write_text(json.dumps({
+            "schema": 1,
+            "statusline": {
+                "value": self.legacy_value(),
+                "had_prior": False,
+                "created_file": False,
+                "shim": str(outside),
+                "shim_sha256": hashlib.sha256(b"#!/bin/sh\n").hexdigest(),
+            },
+        }))
+        results = self.run_harness("claude")
+        self.assertEqual(self.by_name(results).status, "migrated")
+        self.assertEqual(self.by_name(results, "statusline").status, "preserved")
+        self.assertTrue(outside.is_file())
+
+    def test_cleanup_handbacks_removes_markers_and_preserves_unknowns(self):
+        handbacks = self.home / ".leos-agent-local" / "handbacks"
+        handbacks.mkdir(parents=True)
+        (handbacks / ("a" * 64 + ".json")).write_text("{}")
+        (handbacks / ("b" * 64 + ".json.lock")).write_text("")
+        (handbacks / "tmpabc123.tmp").write_text("")
+        results = self.run_harness("claude")
+        self.assertClean(results)
+        self.assertEqual(self.by_name(results, "handbacks").status, "removed")
+        self.assertFalse(handbacks.exists())
+
+        # Empty directory cleanup happens only after transaction commit succeeds.
+        handbacks.mkdir(parents=True)
+        self.receipt().write_text("{not json")
+        failed = self.run_harness("claude")
+        self.assertTrue(any(r.failed for r in failed))
+        self.assertTrue(handbacks.is_dir())
+        self.receipt().unlink()
+        self.assertClean(self.run_harness("claude"))
+        self.assertFalse(handbacks.exists())
+
+        # Unknown file or symlink keeps the directory intact.
+        handbacks.mkdir(parents=True)
+        foreign = handbacks / "keep.txt"
+        foreign.write_text("mine")
+        preserved = self.run_harness("claude")
+        self.assertEqual(self.by_name(preserved, "handbacks").status, "preserved")
+        self.assertEqual(foreign.read_text(), "mine")
 
 
 if __name__ == "__main__":

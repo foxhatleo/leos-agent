@@ -149,6 +149,13 @@ class TestContents(BundleCase):
             if data.get("status") not in ("ok", "partial"):
                 self.assertIn("- %s: %s" % (name, data["status"]), readme)
 
+    def test_headline_handles_none_sessions_from_ccusage(self):
+        text = self.bundle.headline({"harnesses": {
+            "hermes": {"status": "ok", "source": "ccusage", "sessions": None,
+                       "main": {"requests": 2}, "subagent": {"requests": 0}, "reference_cost": {}},
+        }})
+        self.assertIn("hermes: ccusage, 2 main + 0 subagent request(s)", text)
+
 
 class TestArguments(BundleCase):
     def run_main(self, *args):

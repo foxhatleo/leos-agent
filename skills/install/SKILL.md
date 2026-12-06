@@ -19,34 +19,31 @@ Native plugin installation enables discovery; this helper maintains artifacts
 that need machine-specific paths or models. It does not install other harnesses
 or silently approve hook trust. What it does per harness:
 
-- Codex: install the cheap, standard, premium, parent, and reviewer agent
-  TOMLs and the read-only review lens; remove a legacy global policy block.
-  Review hook trust in `/hooks` afterward. Rerun after upgrading the plugin.
-- Cursor: install the same six native user agent profiles; remove the old
-  global routing rule that stock Cursor did not load. The plugin supplies its
-  native rule. Rerun after changing tier mappings.
+- Codex: install the cheap, standard, premium, reviewer, and read-only review
+  lens TOMLs; remove a legacy global policy block. Review hook trust in
+  `/hooks` afterward (also required after upgrading hook definitions). Rerun
+  after upgrading the plugin.
+- Cursor: remove obsolete `leos-agent-routing.mdc` and generated `~/.cursor/agents/leo-*.md`
+  copies left by earlier releases when unchanged; current releases rely on
+  Cursor's native rule (`rules/preferences.md`) and portable skills directly
+  from the plugin without hooks or copied agents.
 - OpenCode: register the plugin and one rendered instruction in the active
   JSON/JSONC config while preserving comments/unrelated entries; install the
-  six native agents and skill/reference copies (none on OpenCode 2, whose
+  five native agents and skill/reference copies (none on OpenCode 2, whose
   plugin registers the skills; edited copies stay); remove unchanged old
   command wrappers. The instruction is a rendered copy of the policy: rerun after an
   upgrade, a routing change, or a source/cache path change, then restart
   OpenCode. OpenCode 2 ignores the instruction; there the plugin adds the
   policy to each request. OpenCode 1 needs 1.4 or later.
-- Claude, Hermes and Pi: only remove a policy block an older release left in
-  the global instruction file. Their plugin or extension supplies everything
-  else, so on a machine without such a block there is nothing to do.
-- Claude `--statusline`, only when the user asks for it: write a launcher to
-  `~/.leos-agent-local/bin/statusline` and set `statusLine` in `settings.json`
-  to it (model, session cost, children by tier with reference cost). The
-  launcher finds the current plugin at run time, so upgrades need no rerun.
-  Other settings stay as they are; a different `statusLine` is a conflict
-  unless `--force-path <settings.json>` names the file, and uninstall or rollback
-  puts it back and removes the launcher.
+- Claude, Hermes and Pi: remove any policy block an older release left in the
+  global instruction file; on Claude, also migrate away any obsolete
+  leos-agent `statusLine`, launcher shim, and handback markers recorded from an
+  earlier release. Their plugin or extension supplies everything else, so on a
+  clean machine there is nothing to do.
 
-All three file-writing harnesses also remove unchanged copies of the retired
-`leo-runner` and `leo-executor` profiles. The harness config directory must
-already exist; the helper never creates one.
+Codex and OpenCode also remove unchanged copies of the retired `leo-runner`,
+`leo-executor`, and `leo-parent` profiles. Except for Cursor retirement, the
+target harness config directory must already exist; the helper never creates one.
 
 The helper stages and validates changes before applying them, backs up affected
 files under `~/.leos-agent-local/install-backups`, and restores earlier writes

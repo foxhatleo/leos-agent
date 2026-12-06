@@ -25,9 +25,9 @@ The repo root *is* the plugin. Six manifests sit side by side over one tree:
 
 | Path | Role |
 |---|---|
-| `rules/preferences.md` | The always-loaded policy. Cursor reads it raw as an always-apply rule, so the routing region's shipped default is written for Cursor, and its sessionStart hook adds the live render; OpenCode reads a copy the installer renders, current only until the next upgrade or routing change (`--check` flags it); every other harness renders it live through `scripts/emit_payload.py` or a native hook, replacing that region. The Claude render also drops `payload.CLAUDE_DROP`, lines Claude Code's own Agent guidance already covers. |
+| `rules/preferences.md` | The always-loaded policy. Cursor reads it raw as an always-apply rule, so the routing region's shipped default is written for Cursor (no hooks or installed agent copies); OpenCode reads a copy the installer renders, current only until the next upgrade or routing change (`--check` flags it); every other harness renders it live through `scripts/emit_payload.py` or a native hook, replacing that region. |
 | `skills/` | Portable skills. `skills-claude/` holds the two Claude-only ones. `reference/` subdirectories hold deferred procedure text. |
-| `agents/` | Claude Code agent profiles (`leo-cheap`, `leo-standard`, `leo-premium`, `leo-parent`, `leo-reviewer`, and the read-only review lens `leo-lens`, whose tier comes from the dispatch's `model`). The retired `leo-runner`/`leo-executor` names have no profile but still map to cheap/standard in routing code. |
+| `agents/` | Claude Code agent profiles (`leo-cheap`, `leo-standard`, `leo-premium`, `leo-reviewer`, and the read-only review lens `leo-lens`, whose tier comes from `model` within the parent ceiling). Retired `leo-runner`/`leo-executor`/`leo-parent` have no profiles; routing code maps `leo-runner`/`leo-executor` to cheap/standard and `leo-parent` to parent. |
 | `payload/` | Codex agent TOMLs, the bundled price catalog, legacy-copy hashes. |
 | `hooks/` | Native hook manifests per harness. Scripts they call live in `scripts/` so npm installs ship them. |
 | `scripts/` | Installer, guard, routing engine, diagnostics, release tooling, and the review helpers (`ghreview.py`, `watch_review.py`, `review_worktree.py`, `review_peer.py`). Stdlib-only Python, Python 3.9 floor. |
@@ -61,9 +61,8 @@ python3 scripts/measure_context.py --check
   `modules` entry, or the guard's Claude correction path changes.
 - `check.py` is the structural gate (version agreement, manifest paths, skill
   frontmatter, invocation split, plugin-root references, installer
-  idempotency, marker safety, determinism, identifying strings, and 10: the
-  Claude render differs from the raw policy only by `CLAUDE_DROP`, each entry
-  matching once; 11: every script parses at Python 3.9 grammar; 12: every
+  idempotency, marker safety, determinism, identifying strings; 11: every
+  script parses at Python 3.9 grammar; 12: every
   documented `python3 "<plugin-root>/scripts/X.py"` line in a skill parses
   against `X.build_parser()`; 13: no em dash in shipped prompt text, docs or
   script strings). Read its numbered comments before adding a new kind of
@@ -79,12 +78,11 @@ python3 scripts/measure_context.py --check
 
 Use `scripts/measure_context.py --check`; its ceilings are real budgets.
 
-- The policy body has a 2.6 KB component limit (raised from 2.2 KB on
-  2026-09-21 so the delegation rule could become a procedure: decompose, gate on
-  verifiability, escalate one tier on a failed check). Measure the current size.
-  Every sentence added to `rules/preferences.md` must displace one or earn its
-  bytes. Prefer ordinary hook code for enforceable rules; do not add always-loaded
-  prose to describe implementation details.
+- The policy body has a 700 B component limit (tightened from 2.6 KB when
+  `rules/preferences.md` became a compact delegation + ceiling + verification
+  card). Measure the current size. Every sentence added to `rules/preferences.md`
+  must displace one or earn its bytes. Prefer ordinary hook code for enforceable
+  rules; do not add always-loaded prose to describe implementation details.
 - `emit_payload.py` output must be byte-identical for unchanged inputs. Volatile
   output can invalidate the reusable cache prefix from the changed point onward.
 - Keep volatile state out of always-loaded text: prices, versions, dates,
@@ -107,29 +105,26 @@ Use `scripts/measure_context.py --check`; its ceilings are real budgets.
 
 The policy in `rules/preferences.md` applies to work on this repo too.
 
-- Follow its cheap/standard/premium/parent-level tiers and delegation criteria.
-  Delegation is decided by decomposition and gated on a named check; a failed
-  check escalates one tier with a brief starting `Escalation from <tier>:`.
-  Workers end with `Result:` and `Verified:` lines; the observer parses them.
-  Parent-level is exceptional. Workers never delegate except a PR reviewer's
-  bounded read-only lenses. Prefer fresh context and absolute starting paths.
+- Follow its cheap/standard/premium tiers and delegation criteria.
+  Delegation is decided by decomposition, gated on a named check, and capped
+  at the parent's reference price; on a failed check, decide locally or
+  re-dispatch one tier up within the ceiling. Workers never delegate except a PR
+  reviewer's bounded read-only lenses. Prefer fresh context and absolute
+  starting paths.
 - Keep the orchestrator at least as capable as its workers. If work exceeds it,
   upgrade or hand off the main task rather than pull in stronger children. This
   is Leo's engineering policy; the guard enforces reference prices, not capability.
-- The dispatch guard (`scripts/dispatch_guard.py`) blocks or corrects an agent
-  dispatch that names no model on a harness that can name one (on Claude, only
-  agents that would inherit the parent, and its own tiers). It is a cost
-  guardrail, fails open, and is not a security boundary. Plugin installs namespace agent types
-  as `leos-agent:leo-cheap`; the guard recognises both forms.
+- The dispatch guard (`scripts/dispatch_guard.py`) blocks or corrects an
+  over-ceiling dispatch or explicit `routing.json` override on harnesses that
+  can name a model, without silently changing Claude built-in agents unless
+  configured in `routing.json` or over the parent ceiling. It is a cost
+  guardrail, fails open, and is not a security boundary. Plugin installs namespace
+  agent types as `leos-agent:leo-cheap`; the guard recognises both forms.
 - Never relay a subagent's self-report as verification. Read the diff, run the
-  command, check the registry. A worker's `Result:` line is a routing signal
-  for the log, not evidence.
-- The dispatch log holds enums, booleans, counts, hashes, and tier tokens. No
-  brief text, no result text, no evidence strings. `outcome.py` is the one
-  parser and returns nothing else. Cursor rows without a subagentStop summary
-  are status-only; Codex escalation markers are `unobservable`; Hermes and Pi
-  completion rows depend on the installed build firing the hook, and the
-  report names silent harnesses.
+  command, check the registry.
+- The dispatch log (`scripts/dispatch_log.py`) holds guard-decision audit rows
+  only: enums, booleans, counts, hashes, and tier/model tokens (no brief text, no
+  result text, no evidence strings, and no `SubagentStop` completion hooks).
 - Tier labels are capability choices, not a guaranteed price ordering. Unknown
   IDs, ambiguous prices, and input/output/cache-rate crossovers remain explicit diagnostics.
   Price aliases must never rewrite the model ID sent to a harness. Catalog
@@ -223,9 +218,8 @@ The policy in `rules/preferences.md` applies to work on this repo too.
 - **Codex** uses native `/hooks` trust for changed hook definitions, and a
   changed script a hook runs needs the same re-trust; do not bypass it or
   assume enabling a plugin approves hooks. Batch related releases. Codex shows
-  a PreCompact `systemMessage` in its UI and Cursor a preCompact
-  `user_message`; Claude Code discards both kinds, so it gets no handoff
-  reminder.
+  a PreCompact `systemMessage` in its UI; Claude Code discards it, so it gets
+  no handoff reminder.
   `spawn_agent` selects the model by `model` and `reasoning_effort`; `agent_type`,
   offered once roles exist, layers its role config after them. A role cannot
   set `sandbox_mode`: a child keeps its parent's sandbox (codex-rs
@@ -234,18 +228,9 @@ The policy in `rules/preferences.md` applies to work on this repo too.
   hooks name the tool `collaborationspawn_agent`. Use `fork_turns="none"` for fresh
   context. Customized profiles can override spawn selection. Encrypted or absent
   rollout briefs are unavailable data, not zero-length work.
-- **Cursor** remains best-effort. It has no per-agent tool restriction and no
-  parent-agent identity at `subagentStart`; worker no-delegation is prose only.
-  Plugin hooks run from the plugin directory, but `stop` and `subagentStop`
-  run from the workspace root, so `hooks-cursor.json` calls scripts through
-  `$CURSOR_PLUGIN_ROOT`. Read only documented fields (`subagent_id` and
-  `tool_call_id` at start; stop documents no id; there is no `agent_message`,
-  so a deny carries `user_message`). `sessionStart` returns the live rendered
-  policy as `additional_context`, `subagentStop` re-prompts a worker missing
-  its contract lines once through `followup_message`, and `cursor_hook.py`
-  always prints one JSON object and fails open, since invalid JSON blocks a
-  permission hook. Validate against native templates and disclose runtime
-  coverage separately.
+- **Cursor** remains best-effort: it receives only raw `rules/preferences.md`
+  and portable skills (no runtime hooks and no generated user agent copies).
+  `leo-install.py cursor` only retires unchanged obsolete rule/agent copies.
 - **OpenCode** config can add skill directories (`skills.paths`, `skills.urls`)
   and plugins get a `config(cfg)` hook, but on OpenCode 1 the installer still
   copies skills with the absolute plugin root baked in. Its config is
@@ -283,8 +268,10 @@ The policy in `rules/preferences.md` applies to work on this repo too.
   `experimental.subagent_depth` of 1 stops a child from dispatching. `opencode run --standalone` reads stdin when
   it is not a terminal: give it `< /dev/null` in scripts.
 - **Hermes** has one global delegation model, not per-task tiers. Preserve that
-  native setting; saved tier mappings do not implement per-task routing.
-  `SOUL.md` migration applies only if the file already exists.
+  native setting; saved tier mappings do not implement per-task routing, and
+  `doctor.py` statically checks `config.yaml` when `delegation.model` exceeds
+  the main model's reference price. `SOUL.md` migration applies only if the
+  file already exists.
 - **Pi** uses package metadata for skill discovery; do not register duplicates
   from the extension. Delegation/model control depends on the subagent extension.
 - Check installed tools and credentials each session rather than treating an
@@ -476,7 +463,9 @@ front end's steps are in `submit.md`, `followup.md`, `execution.md` and
   was considered and dropped: no documented way for a session to create one.
 - The cross-model lens (`review_peer.py`) runs only when the user enabled it,
   discloses that the diff goes to a second provider, never counts as coverage,
-  and raises confidence only when `independence_verified` is true.
+  raises confidence only when `independence_verified` is true, refuses
+  non-public repos unless `visibility == "public"` (or owner is hand-added to
+  `allowed_owners`), and restricts `--context` to `<data_root>/reviews/scratch/`.
 
 ## Security and untrusted input
 

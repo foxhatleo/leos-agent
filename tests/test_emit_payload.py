@@ -228,38 +228,33 @@ class TestFailsOpen(unittest.TestCase):
             self.assertEqual(result.stdout, "")
             self.assertNotIn("Traceback", result.stdout)
 
+    def test_breadcrumbs_sanitize_newlines_and_paths_and_cap_stdin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            oversized = json.dumps({"session_id": "s", "pad": "x" * (2 * 1024 * 1024 + 100)})
+            ok = emit(ROOT, {"LEOS_AGENT_HARNESS": "claude", "LEOS_AGENT_LOCAL_PATH": tmp}, stdin=oversized)
+            self.assertEqual(ok.returncode, 0)
+            self.assertTrue(ok.stdout.strip())
+
+            import emit_payload as ep
+            with unittest.mock.patch.dict(os.environ, {"LEOS_AGENT_LOCAL_PATH": tmp}):
+                ep._breadcrumb("bad\nline\r\t" + ("y" * 300))
+            log_text = (Path(tmp) / "emit-payload.log").read_text(encoding="utf-8")
+            self.assertEqual(len(log_text.splitlines()), 1)
+            self.assertLessEqual(len(log_text.strip()), 200)
+
 
 class TestClaudePolicyRender(unittest.TestCase):
-    """Claude's own Agent tool guidance covers some policy lines; only Claude drops them."""
-
-    DROPPED = ("Do not repeat finished investigation to hand it off.",
-               "Pass large briefs and diffs as file paths, not inline.",
-               "Do not copy history or repeat returned work.",
-               "parallel work must justify its integration cost")
+    """Claude's rendered policy stays compact, well-formed, and deterministic."""
 
     @staticmethod
     def flat(text):
         return " ".join(text.split())
 
-    def test_claude_render_omits_the_dropped_sentences(self):
+    def test_claude_render_keeps_core_rules(self):
         out = self.flat(emit(ROOT, {"LEOS_AGENT_HARNESS": "claude"}).stdout)
-        for sentence in self.DROPPED:
-            with self.subTest(sentence=sentence):
-                self.assertNotIn(sentence, out)
-
-    def test_every_other_harness_keeps_them(self):
-        for harness in routing.HARNESSES:
-            if harness == "claude":
-                continue
-            out = self.flat(emit(ROOT, {"LEOS_AGENT_HARNESS": harness}).stdout)
-            for sentence in self.DROPPED:
-                with self.subTest(harness=harness, sentence=sentence):
-                    self.assertIn(sentence, out)
-
-    def test_the_rules_that_must_stay_are_still_there(self):
-        out = self.flat(emit(ROOT, {"LEOS_AGENT_HARNESS": "claude"}).stdout)
-        for kept in ("Result: escalate", "Escalation from <tier>:", "Never deliberately choose a child more expensive",
-                     "Verify the final result yourself", "name the check that proves the result"):
+        for kept in ("Never pick a child pricier than the parent",
+                     "with a named check",
+                     "Verify results yourself with evidence"):
             with self.subTest(kept=kept):
                 self.assertIn(kept, out)
 
@@ -272,21 +267,10 @@ class TestClaudePolicyRender(unittest.TestCase):
         self.assertNotIn(" \n", out)
         self.assertNotIn("\n\n\n", out)
 
-    def test_claude_render_is_deterministic_and_smaller_by_the_dropped_bytes(self):
+    def test_claude_render_is_deterministic(self):
         config = {}
         first = payload.payload_body(ROOT, "claude", config)
         self.assertEqual(first, payload.payload_body(ROOT, "claude", config))
-        raw = payload.payload_body(ROOT, "codex", config)
-        stanza = len(routing.stanza("codex", config)) - len(routing.stanza("claude", config))
-        expected = 0
-        for entry in payload.CLAUDE_DROP:
-            expected += len(payload._drop_pattern(entry).search(raw).group(0))
-        self.assertGreater(expected, 150)
-        self.assertEqual(len(raw) - len(first), expected + stanza)
-
-    def test_a_drop_that_no_longer_matches_fails_loudly(self):
-        with self.assertRaises(payload.PayloadError):
-            payload.drop_claude_redundant("A policy that lost its sentences.")
 
 
 if __name__ == "__main__":

@@ -18,6 +18,5 @@
   "rules": "./rules/",
   "skills": "./skills/",
   "commands": [],
-  "hooks": "./hooks/hooks-cursor.json",
   "agents": []
 }

@@ -28,19 +28,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 EVAL_DIR = "evals"
-# The write-capable suite: its cases edit files and run their tests, so the run
-# needs an operator grant. This is the narrowest that its case passes with;
-# the read-only suite needs none.
 GRANTS = {"evals-write": ("Edit", "Write", "Bash(python3 -m unittest:*)")}
 ARMS = ("with", "without")
-# Settings a run inherits from the shell that change which model answers.
-MODEL_OVERRIDES = ("CLAUDE_CODE_SUBAGENT_MODEL", "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
-                   "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL")
-# Per-run metrics, in report order. Token metrics need the run's usage record.
+MODEL_OVERRIDES = ("CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE", "ANTHROPIC_MODEL",
+                   "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                   "ANTHROPIC_SMALL_FAST_MODEL")
 METRICS = ("cost_usd", "turns", "cache_read", "new_input", "output")
 TOKEN_FIELDS = (("input", "inputTokens"), ("cache_write", "cacheCreationInputTokens"),
                 ("cache_read", "cacheReadInputTokens"), ("output", "outputTokens"))
-# A directory the eval CLI kept with --keep-temp: <tmp>/e-XXXXXX/out/trace.jsonl.
 KEPT_DIR = re.compile(r"e-[A-Za-z0-9]{6}")
 
 
@@ -81,12 +76,7 @@ def signed_rank_distribution(doubled_ranks):
 
 
 def wilcoxon(deltas):
-    """Exact two-sided Wilcoxon signed-rank test of median(deltas) == 0.
-
-    Zero differences are dropped (Wilcoxon's convention); tied magnitudes take
-    average ranks, and the null distribution is enumerated for those ranks, so
-    the p-value is exact for any n and any ties.
-    """
+    """Exact two-sided Wilcoxon signed-rank test of median(deltas) == 0."""
     nonzero = [d for d in deltas if d != 0]
     n = len(nonzero)
     result = {"n": len(deltas), "n_nonzero": n, "w_plus": 0.0, "w_minus": 0.0, "p": 1.0, "rank_biserial": None}
@@ -106,20 +96,28 @@ def wilcoxon(deltas):
     return result
 
 
+def _validate_alpha(alpha):
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or math.isnan(alpha) or not (0 < alpha < 1):
+        raise ValueError(f"alpha must be strictly between 0 and 1, got {alpha!r}")
+
+
 def hodges_lehmann(deltas, confidence=0.95):
     """Hodges-Lehmann estimate of the median difference with its exact
-    distribution-free confidence interval (Walsh averages), or interval None
-    when n is too small to reach the confidence at all."""
-    n = len(deltas)
-    if not n:
+    distribution-free confidence interval on nonzero pairs."""
+    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or math.isnan(confidence) or not (0 < confidence < 1):
+        raise ValueError(f"confidence must be strictly between 0 and 1, got {confidence!r}")
+    if not deltas:
         return {"estimate": None, "low": None, "high": None, "confidence": None}
-    walsh = sorted((deltas[i] + deltas[j]) / 2 for i in range(n) for j in range(i, n))
-    counts = signed_rank_distribution(list(range(2, 2 * n + 1, 2)))  # untied ranks, doubled
+    nonzero = [d for d in deltas if d != 0]
+    n = len(nonzero)
+    if not n:
+        return {"estimate": 0.0, "low": None, "high": None, "confidence": None}
+    walsh = sorted((nonzero[i] + nonzero[j]) / 2 for i in range(n) for j in range(i, n))
+    counts = signed_rank_distribution(list(range(2, 2 * n + 1, 2)))
     total = 2 ** n
     alpha = 1 - confidence
-    # k: the largest count with P(W+ <= k - 1) <= alpha / 2.
     k, tail = 0, 0.0
-    while True:
+    while 2 * k < len(counts):
         nxt = tail + counts[2 * k] / total
         if nxt > alpha / 2:
             break
@@ -143,8 +141,7 @@ def sign_test(wins, losses):
 # ---- reading the eval CLI's output ------------------------------------------
 
 def usage_from_trace(path):
-    """The run's final `result` record, reduced to counts: per-model tokens
-    and list-price cost, turns, and children started. None if absent."""
+    """The run's final `result` record, reduced to counts."""
     record = None
     try:
         with open(path, encoding="utf-8") as handle:
@@ -201,12 +198,7 @@ def run_record(raw, usage):
 
 
 def load_pairs(results, usage=None):
-    """Pairs (case, index, with_run, without_run) from eval --json results.
-
-    Run i of one arm pairs with run i of the other in the same case and result
-    file; a run without its partner (a cost ceiling hit mid-case) is dropped
-    and counted.
-    """
+    """Pairs (case, index, with_run, without_run) from eval --json results."""
     usage = usage or {}
     pairs, unpaired = [], 0
     for result in results:
@@ -239,9 +231,8 @@ def compare(pairs, metric, confidence):
 
 
 def summarize(pairs, unpaired=0, alpha=0.05):
+    _validate_alpha(alpha)
     confidence = 1 - alpha
-    # A run that errored (the CLI failed to start it, a timeout) gave no
-    # answer to grade, so its pair says nothing about correctness either.
     clean = [p for p in pairs if not (p["with"]["error"] or p["without"]["error"])]
     errored = len(pairs) - len(clean)
     with_ok = sum(p["with"]["correct"] for p in clean)
@@ -251,20 +242,33 @@ def summarize(pairs, unpaired=0, alpha=0.05):
     cases = {}
     for p in pairs:
         cases.setdefault(p["case"], []).append(p)
+    case_rows = []
+    for name, items in cases.items():
+        clean_items = [i for i in items if not (i["with"]["error"] or i["without"]["error"])]
+        paired_cost = [i for i in clean_items
+                       if i["with"]["cost_usd"] is not None and i["without"]["cost_usd"] is not None]
+        case_rows.append({
+            "case": name,
+            "n": len(clean_items),
+            "with_cost_median": median([i["with"]["cost_usd"] for i in paired_cost]),
+            "without_cost_median": median([i["without"]["cost_usd"] for i in paired_cost]),
+            "with_correct": sum(i["with"]["correct"] for i in clean_items),
+            "without_correct": sum(i["without"]["correct"] for i in clean_items),
+            "with_children": sum(i["with"]["children"] or 0 for i in clean_items),
+        })
+    model_costs = {arm: {} for arm in ARMS}
+    for p in clean:
+        for arm in ARMS:
+            for model, usd in (p[arm].get("models") or {}).items():
+                if usd is not None:
+                    model_costs[arm][model] = model_costs[arm].get(model, 0.0) + usd
     return {
         "pairs": len(pairs), "unpaired_runs": unpaired, "errored_pairs": errored, "alpha": alpha,
         "metrics": [compare(pairs, metric, confidence) for metric in METRICS],
         "correctness": {"n": len(clean), "with": with_ok, "without": without_ok, "with_only_correct": wins,
                         "without_only_correct": losses, "p": sign_test(wins, losses)},
-        "cases": [{"case": name, "n": len(items),
-                   "with_cost_median": median([i["with"]["cost_usd"] for i in items
-                                               if i in clean and i["with"]["cost_usd"] is not None]),
-                   "without_cost_median": median([i["without"]["cost_usd"] for i in items
-                                                  if i in clean and i["without"]["cost_usd"] is not None]),
-                   "with_correct": sum(i["with"]["correct"] for i in items if i in clean),
-                   "without_correct": sum(i["without"]["correct"] for i in items if i in clean),
-                   "with_children": sum(i["with"]["children"] or 0 for i in items)}
-                  for name, items in cases.items()],
+        "cases": case_rows,
+        "model_costs": {arm: {m: round(v, 6) for m, v in sorted(costs.items())} for arm, costs in model_costs.items()},
     }
 
 
@@ -344,12 +348,20 @@ def render(summary):
         out.append(f"{c['case']:<32} {c['n']:>3} {fmt_num(c['with_cost_median']):>10} "
                    f"{fmt_num(c['without_cost_median']):>10} {c['with_correct']:>4}/{c['without_correct']:<4} "
                    f"{c['with_children']:>8}")
+    model_costs = summary.get("model_costs") or {}
+    if any(model_costs.get(arm) for arm in ARMS):
+        out.append("")
+        for arm in ARMS:
+            parts = [f"{m} ${v:.4f}" for m, v in sorted((model_costs.get(arm) or {}).items())]
+            if parts:
+                out.append(f"  {arm + ' models':<14} " + ", ".join(parts))
     out.append("")
     out.extend(verdict(summary))
     return "\n".join(out)
 
 
 def report(results, usage=None, alpha=0.05):
+    _validate_alpha(alpha)
     pairs, unpaired = load_pairs(results, usage)
     summary = summarize(pairs, unpaired, alpha)
     summary["verdict"] = verdict(summary)
@@ -396,9 +408,12 @@ def ledger_total(path):
     return total
 
 
+def _sanitize_ledger_field(value):
+    return re.sub(r"[|\r\n]+", " ", str(value)).strip()
+
+
 def budget_refusal(args):
-    """Why a run must not start, or None. The ceiling is checked before each
-    agent run launches, so a run can overshoot by the runs already in flight."""
+    """Why a run must not start, or None."""
     if args.budget_usd is None:
         return None
     if not args.ledger:
@@ -418,8 +433,6 @@ def remove_kept(trace_path):
     if trace.name != "trace.jsonl" or trace.parent.name != "out" or not KEPT_DIR.fullmatch(kept.name) \
             or kept.is_symlink() or not kept.is_dir():
         return False
-    # The CLI seals what the plugin wrote (mode 000) and makes the rest
-    # read-only; open each directory before descending into it.
     os.chmod(kept, stat.S_IRWXU)
     for dirpath, dirnames, _ in os.walk(kept):
         for name in dirnames:
@@ -428,6 +441,13 @@ def remove_kept(trace_path):
                 os.chmod(path, stat.S_IRWXU)
     shutil.rmtree(kept)
     return True
+
+
+def eval_env(environ=None):
+    """Environment for eval subprocesses: strip model overrides and LEOS_AGENT_*."""
+    source = os.environ if environ is None else environ
+    return {k: v for k, v in source.items()
+            if k not in MODEL_OVERRIDES and not k.startswith("LEOS_AGENT_")}
 
 
 def cmd_run(args):
@@ -440,7 +460,7 @@ def cmd_run(args):
     out_dir.mkdir(parents=True, exist_ok=True)
     json_path = out_dir / "result.json"
     cmd = eval_command(args, json_path)
-    env = {k: v for k, v in os.environ.items() if k not in MODEL_OVERRIDES}
+    env = eval_env()
     print(" ".join(cmd), file=sys.stderr)
     code = subprocess.run(cmd, cwd=str(ROOT), env=env).returncode
     if not json_path.is_file():
@@ -459,9 +479,11 @@ def cmd_run(args):
     (out_dir / "usage.json").write_text(json.dumps(usage, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     cost = result.get("costUsd")
     if args.ledger:
+        cmd_field = _sanitize_ledger_field(" ".join(sys.argv))
+        cost_field = _sanitize_ledger_field(cost if cost is not None else "unknown")
+        out_field = _sanitize_ledger_field(out_dir)
         with open(args.ledger, "a", encoding="utf-8") as handle:
-            handle.write(f"{stamp} | {' '.join(sys.argv)} | {cost if cost is not None else 'unknown'} | "
-                         f"{out_dir}\n")
+            handle.write(f"{stamp} | {cmd_field} | {cost_field} | {out_field}\n")
     summary = report([result], usage, args.alpha)
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=1) + "\n", encoding="utf-8")
     print(render(summary))
@@ -506,6 +528,8 @@ def main(argv=None):
     rep.add_argument("--json", action="store_true")
     rep.add_argument("--alpha", type=float, default=0.05)
     args = parser.parse_args(argv)
+    if isinstance(args.alpha, bool) or math.isnan(args.alpha) or not (0 < args.alpha < 1):
+        parser.error("--alpha must be strictly between 0 and 1")
     if args.command == "run" and (args.runs < 1 or args.max_cost_usd <= 0):
         parser.error("--runs must be at least 1 and --max-cost-usd positive")
     return cmd_run(args) if args.command == "run" else cmd_report(args)

@@ -1,14 +1,5 @@
 #!/usr/bin/env python3
-"""Precedence between the PreToolUse command guard and the agent.spawn mod.
-
-hooks/claude-spawn.js sets LEOS_AGENT_CLAUDE_SPAWN_MOD to its plugin root inside
-the Claude Code process. Claude Code starts this plugin's command hooks with
-CLAUDE_PLUGIN_ROOT set to the same root; a Bash-tool process inherits the
-marker but not CLAUDE_PLUGIN_ROOT (both observed on Claude Code 2.1.296). The
-command hook must stand aside only in the first case, so a dispatch is decided
-once and the gates still work when run from inside a session.
-tests/js/claude-spawn.test.js drives both halves in the order Claude Code runs them.
-"""
+"""Precedence between the PreToolUse command guard and the agent.spawn mod."""
 import importlib.util
 import io
 import json
@@ -47,7 +38,6 @@ class SpawnModPrecedence(unittest.TestCase):
         }
 
     def live(self, **extra):
-        """This plugin's command hook in a Claude Code process whose mod is live."""
         return dict({"LEOS_AGENT_HARNESS": "claude", self.guard.SPAWN_MOD_ENV: str(self.plugin),
                      "CLAUDE_PLUGIN_ROOT": str(self.plugin)}, **extra)
 
@@ -75,19 +65,26 @@ class SpawnModPrecedence(unittest.TestCase):
     @staticmethod
     def agent_call(**args):
         return {"hook_event_name": "PreToolUse", "tool_name": "Agent", "tool_use_id": "toolu_1",
-                "session_id": "s", "tool_input": dict({"subagent_type": "leo-cheap", "prompt": "do it"}, **args)}
+                "session_id": "s", "parent_model": "claude-sonnet-5-5",
+                "tool_input": dict({"subagent_type": "general-purpose", "model": "opus", "prompt": "do it"}, **args)}
 
     def assert_decided(self, result):
         code, out, _ = result
         self.assertEqual(code, 0)
-        self.assertIn("model", json.loads(out)["hookSpecificOutput"]["updatedInput"])
+        self.assertEqual(json.loads(out)["hookSpecificOutput"]["updatedInput"]["model"], "sonnet")
 
     def test_the_command_hook_decides_when_no_mod_is_live(self):
         self.assert_decided(self.run_hook(self.agent_call(), LEOS_AGENT_HARNESS="claude",
                                           CLAUDE_PLUGIN_ROOT=str(self.plugin)))
         self.assertEqual(len(self.rows()), 1)
 
-    def test_the_command_hook_stands_aside_while_its_mod_is_live(self):
+    def test_the_command_hook_stands_aside_before_reading_stdin_while_its_mod_is_live(self):
+        class UnreadStdin:
+            def read(self, *_a, **_kw):
+                raise AssertionError("must not read stdin when spawn mod decides")
+        with mock.patch.dict(os.environ, {**self.env, **self.live()}, clear=False), \
+                mock.patch.object(sys, "stdin", UnreadStdin()):
+            self.assertEqual(self.guard.main([]), 0)
         self.assertEqual(self.run_hook(self.agent_call(), **self.live()), (0, "", ""))
         forced = self.live(CLAUDE_CODE_SUBAGENT_MODEL_FORCE="1", CLAUDE_CODE_SUBAGENT_MODEL="opus")
         self.assertEqual(self.run_hook(dict(self.agent_call(), parent_model="claude-haiku-4-5"), **forced),
@@ -101,8 +98,6 @@ class SpawnModPrecedence(unittest.TestCase):
                          (0, "", ""))
 
     def test_a_process_the_bash_tool_starts_still_gets_decisions(self):
-        # The marker is inherited by everything the session starts; only the
-        # plugin's own hook process also has CLAUDE_PLUGIN_ROOT.
         bash_child = {"LEOS_AGENT_HARNESS": "claude", self.guard.SPAWN_MOD_ENV: str(self.plugin)}
         self.assert_decided(self.run_hook(self.agent_call(), **bash_child))
         self.assertEqual(len(self.rows()), 1)

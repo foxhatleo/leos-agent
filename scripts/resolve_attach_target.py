@@ -21,10 +21,16 @@ import shlex
 import shutil
 import subprocess
 import sys
+import unicodedata
 from hashlib import sha256
 
 PR_NUM_RE = re.compile(r"#?(\d+)", re.ASCII)
-PR_URL_RE = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9]\d*)", re.ASCII)
+CANONICAL_PR_URL_RE = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9]\d*)", re.ASCII)
+PR_URL_RE = re.compile(
+    r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9]\d*)"
+    r"(?:/(?:files|commits)?)?(?:#[A-Za-z0-9_.:/-]+)?",
+    re.ASCII,
+)
 TICKET_RE = re.compile(r"([A-Za-z][A-Za-z0-9]*)-(\d+)", re.ASCII)
 SAFE_REF_RE = re.compile(r"^(?!-)[A-Za-z0-9][A-Za-z0-9._/-]*$")
 # The owner segment of a remote URL: scp-like `host:owner/repo`, or any
@@ -57,9 +63,30 @@ def emit(payload):
     sys.exit(0 if payload.get("status") == "ok" else 1)
 
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+
+def clean_title(text):
+    """Strip ANSI, control, newline, and invisible format/bidi characters from PR titles."""
+    if not isinstance(text, str):
+        return ""
+    text = ANSI_RE.sub("", text)
+    out = []
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat in ("Cc", "Zl", "Zp"):
+            out.append(" ")
+        elif cat != "Cf":
+            out.append(ch)
+    return re.sub(r"\s+", " ", "".join(out)).strip()
+
+
 def is_safe_pr_url(url):
     """Accept only a canonical public GitHub pull-request URL."""
-    return isinstance(url, str) and bool(PR_URL_RE.fullmatch(url))
+    if not isinstance(url, str):
+        return False
+    m = CANONICAL_PR_URL_RE.fullmatch(url)
+    return bool(m) and m.group(1) not in (".", "..") and m.group(2) not in (".", "..")
 
 
 def is_safe_ref(ref):
@@ -80,13 +107,13 @@ def suggested_worktree(root, branch):
     return os.path.join(root, ".claude", "worktrees", f"{readable}-{digest}")
 
 
-def build_attach_command(workdir, pr_url, base_ref, branch, rtk=False):
+def build_attach_command(workdir, pr_url, base_ref, branch, rtk=True):
     """Build the intentional compound attach command with every value quoted.
 
-    rtk's Bash hook splits the command on `;` and rewrites the `gh pr create`
-    segment to `rtk gh pr create`, which runs the real gh and skips the stub
-    function. An `RTK_DISABLED=` assignment in that segment's prefix is rtk's
-    own opt-out, so it is added whenever rtk is configured.
+    rtk's Bash hook splits the command and rewrites `gh pr create` to
+    `rtk gh pr create`, which runs the real gh and skips the stub function. An
+    unconditional `RTK_DISABLED=1` prefix ensures rtk never fails open into a
+    real `gh pr create --draft`.
 
     A user alias named gh (a 1Password-style `alias gh='op plugin run -- gh'`
     is common) is expanded wherever gh stands in command position. `gh() {`
@@ -95,11 +122,11 @@ def build_attach_command(workdir, pr_url, base_ref, branch, rtk=False):
     outside command position, and `\\gh` suppresses alias expansion while still
     finding the function; the desktop app's `\\bgh\\s+pr\\s+create\\b` still
     matches."""
-    bypass = "RTK_DISABLED=1 " if rtk else ""
+    del rtk
     return (
         'function gh { echo "$PR_URL"; }; '
-        f"cd {shlex.quote(workdir)}; "
-        f"{bypass}PR_URL={shlex.quote(pr_url)} \\gh pr create --draft "
+        f"cd {shlex.quote(workdir)} && "
+        f"RTK_DISABLED=1 PR_URL={shlex.quote(pr_url)} \\gh pr create --draft "
         f"--base {shlex.quote(base_ref)} --head {shlex.quote(branch)}"
     )
 
@@ -165,11 +192,13 @@ def branch_exists_local(branch):
 
 def branch_exists_remote(branch):
     ref = f"refs/heads/{branch}"
-    rc, out, _ = run(["git", "ls-remote", "--heads", "origin", ref])
-    if rc != 0:
-        return False
-    # ls-remote patterns match by trailing path components; keep exact names only.
-    return any(line.split("\t", 1)[-1] == ref for line in out.splitlines())
+    remote = push_remote(branch)
+    remotes = [remote] if remote == "origin" else [remote, "origin"]
+    for rem in remotes:
+        rc, out, _ = run(["git", "ls-remote", "--heads", rem, ref])
+        if rc == 0 and any(line.split("\t", 1)[-1] == ref for line in out.splitlines()):
+            return True
+    return False
 
 
 def all_known_branches():
@@ -260,20 +289,25 @@ def pr_by_number(number):
 def prs_for_branch(branch, owners):
     """(own, foreign, error): PRs whose head is this branch of an accepted
     owner, and same-named heads from other forks, kept apart."""
-    rc, out, err = run(
-        [
-            "gh", "pr", "list", "--head", branch, "--state", "all",
-            "--json", PR_FIELDS, "--limit", "20",
-        ]
-    )
-    if rc != 0:
-        return [], [], err or f"`gh pr list` failed for branch {branch}"
-    try:
-        prs = json.loads(out)
-    except json.JSONDecodeError as exc:
-        return [], [], f"could not parse `gh pr list` output: {exc}"
-    prs = [p for p in prs if isinstance(p, dict)] if isinstance(prs, list) else []
-    return [p for p in prs if is_own(p, owners)], [p for p in prs if not is_own(p, owners)], None
+    for limit in (100, 1000):
+        rc, out, err = run(
+            [
+                "gh", "pr", "list", "--head", branch, "--state", "all",
+                "--json", PR_FIELDS, "--limit", str(limit),
+            ]
+        )
+        if rc != 0:
+            return [], [], err or f"`gh pr list` failed for branch {branch}"
+        try:
+            prs = json.loads(out)
+        except json.JSONDecodeError as exc:
+            return [], [], f"could not parse `gh pr list` output: {exc}"
+        prs = [p for p in prs if isinstance(p, dict)] if isinstance(prs, list) else []
+        own = [p for p in prs if is_own(p, owners)]
+        foreign = [p for p in prs if not is_own(p, owners)]
+        if own or len(prs) < limit:
+            return own, foreign, None
+    return own, foreign, None
 
 
 def prs_by_search(term):
@@ -307,7 +341,7 @@ def as_candidate(pr):
         "branch": pr.get("headRefName"),
         "base_ref": pr.get("baseRefName"),
         "state": pr.get("state"),
-        "title": pr.get("title"),
+        "title": clean_title(pr.get("title")),
     }
 
 
@@ -321,6 +355,8 @@ def resolve(identifier, repo):
     url_match = PR_URL_RE.fullmatch(ident)
     if url_match:
         owner, name, number = url_match.groups()
+        if owner in (".", "..") or name in (".", ".."):
+            die(f"invalid repository in PR URL: {owner}/{name}")
         if f"{owner}/{name}".lower() != repo.lower():
             die(
                 f"that PR URL belongs to {owner}/{name}, but this directory is {repo}. "
@@ -492,11 +528,10 @@ def main():
         die("PR URL is not a canonical https://github.com/<owner>/<repo>/pull/<number> URL")
 
     workdir, kind = resolve_workdir(branch, root)
-    rtk = rtk_configured()
 
     payload = {
         "status": "ok",
-        "rtk_bypass": rtk,
+        "rtk_bypass": True,
         "note": note,
         "repo": repo,
         "branch": branch,
@@ -504,7 +539,7 @@ def main():
         "pr_url": pr_url,
         "base_ref": base_ref,
         "pr_state": pr.get("state"),
-        "pr_title": pr.get("title"),
+        "pr_title": clean_title(pr.get("title")),
         "workdir": workdir,
         "workdir_kind": kind,
         "repo_root": root,
@@ -520,7 +555,7 @@ def main():
             f"repo or the branch's push remote; any local `{branch}` here is a different branch."
         )
     if workdir:
-        payload["attach_command"] = build_attach_command(workdir, pr_url, base_ref, branch, rtk)
+        payload["attach_command"] = build_attach_command(workdir, pr_url, base_ref, branch, True)
     emit(payload)
 
 

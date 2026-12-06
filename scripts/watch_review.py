@@ -212,7 +212,7 @@ def eligible(listing, login):
 		for pr in listing
 		if not pr.get("isDraft")
 		and any(
-			r.get("__typename") == "User" and r.get("login") == login
+			isinstance(r, dict) and r.get("__typename") == "User" and r.get("login") == login
 			for r in pr.get("reviewRequests") or []
 		)
 	]
@@ -284,11 +284,71 @@ def viewer_login(cwd):
 def canonical_repo(name, cwd):
 	"""GitHub's spelling of owner/repo. Both halves are case-insensitive and a
 	renamed repository redirects, so one repository has many spellings."""
-	if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name):
+	if not isinstance(name, str) or not ghreview.REPO_RE.fullmatch(name):
 		return None
 	if name not in _CANONICAL:
 		_CANONICAL[name] = gh(["api", f"repos/{name}", "--jq", ".full_name"], cwd).strip() or None
 	return _CANONICAL[name]
+
+
+GITHUB_REMOTE_RE = re.compile(
+	r"(?:^git@github\.com:|^(?:https?|ssh)://(?:[^/@]+@)?github\.com(?::\d+)?/)"
+	r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
+)
+
+
+def _match_state_repo(name):
+	if not isinstance(name, str) or not ghreview.REPO_RE.fullmatch(name):
+		raise ValueError("-R must be OWNER/REPO")
+	data = state_mod.load(state_mod.state_file(STATE_NAME))
+	for existing in data:
+		if existing.lower() == name.lower():
+			return existing
+	return name
+
+
+def local_repo(directory, explicit_repo=None):
+	"""Resolve OWNER/REPO from --repo or local git origin remote without calling GitHub."""
+	if explicit_repo:
+		return _match_state_repo(explicit_repo)
+	try:
+		proc = subprocess.run(
+			["git", "-C", directory, "remote", "get-url", "origin"],
+			capture_output=True, text=True, check=False, timeout=10,
+		)
+	except (OSError, subprocess.SubprocessError):
+		return None
+	if proc.returncode != 0:
+		return None
+	match = GITHUB_REMOTE_RE.search(proc.stdout.strip())
+	if not match:
+		return None
+	repo = match.group(1)
+	if not ghreview.REPO_RE.fullmatch(repo):
+		return None
+	return _match_state_repo(repo)
+
+
+def resolve_repo(args):
+	"""Resolve OWNER/REPO for one-shot commands, skipping GitHub API on local-only commands when possible."""
+	explicit = getattr(args, "repo", None)
+	if explicit:
+		return _match_state_repo(explicit)
+	if args.mode in ("state", "release", "unblock", "forget"):
+		local = local_repo(args.directory)
+		if local:
+			data = state_mod.load(state_mod.state_file(STATE_NAME))
+			if local in data:
+				return local
+			try:
+				return json.loads(gh(["repo", "view", "--json", "nameWithOwner"], args.directory))["nameWithOwner"]
+			except (GhError, OSError, ValueError, KeyError, subprocess.SubprocessError):
+				if args.mode == "state":
+					return local
+				raise
+		return json.loads(gh(["repo", "view", "--json", "nameWithOwner"], args.directory))["nameWithOwner"]
+	repo, _ = identity(args.directory)
+	return repo
 
 
 def graphql(query, variables, cwd, partial=False):
@@ -307,10 +367,12 @@ def graphql(query, variables, cwd, partial=False):
 def connection_nodes(first, next_page):
 	"""Read every page; a repeated or absent continuation is an error."""
 	page, seen = first, set()
-	while True:
-		yield from page["nodes"]
-		info = page["pageInfo"]
-		if not info["hasNextPage"]:
+	while isinstance(page, dict):
+		for node in page.get("nodes") or ():
+			if node is not None:
+				yield node
+		info = page.get("pageInfo") or {}
+		if not info.get("hasNextPage"):
 			return
 		cursor = info.get("endCursor")
 		if not cursor or cursor in seen:
@@ -344,14 +406,19 @@ def discover(cwd):
 	for item in connection_nodes(page(None), page):
 		if not isinstance(item, dict) or "number" not in item:
 			continue  # a result that is not a pull request has no fields here
-
-		def more(cursor, item=item):
-			q = """query($id:ID!,$cursor:String) { node(id:$id) { ... on PullRequest {
+		conn = item.get("reviewRequests")
+		if not isinstance(conn, dict):
+			item["reviewRequests"] = []
+		else:
+			def more(cursor, item_id=item.get("id")):
+				q = """query($id:ID!,$cursor:String) { node(id:$id) { ... on PullRequest {
  reviewRequests(first:100,after:$cursor) { nodes { %s } %s } } } }""" % (REQUEST_FIELDS, PAGE_FIELDS)
-			return graphql(q, {"id": item["id"], "cursor": cursor}, cwd)["node"]["reviewRequests"]
-
-		item["reviewRequests"] = [r.get("requestedReviewer") or {}
-			for r in connection_nodes(item["reviewRequests"], more)]
+				node = graphql(q, {"id": item_id, "cursor": cursor}, cwd).get("node")
+				if not isinstance(node, dict) or not isinstance(node.get("reviewRequests"), dict):
+					raise GhError(f"Pull request node {item_id} unavailable during pagination")
+				return node["reviewRequests"]
+			item["reviewRequests"] = [r.get("requestedReviewer") or {} for r in connection_nodes(conn, more)
+				if isinstance(r, dict)]
 		annotate(item, item, login)
 		listing.append(item)
 	found = candidates(eligible(listing, login), followed(repo, login, cwd))
@@ -648,10 +715,10 @@ def mark_seen(entry, number, threads):
 
 
 def known_heads(entry):
-	"""heads_of, plus the latest head a recorded verdict marks reviewed where the watcher recorded none."""
+	"""heads_of, updated with the latest head a recorded verdict marks reviewed."""
 	known = heads_of(entry)
 	for number, heads in verdict_heads(entry).items():
-		known.setdefault(number, heads[-1])
+		known[number] = heads[-1]
 	return known
 
 
@@ -662,6 +729,7 @@ def record(repo, number, head, claim_token=None, result=None):
 	with state_mod._locked(path):
 		data = state_mod.load(path)
 		entry = data.get(repo, {})
+		existing_claim = (entry.get("claims") or {}).get(str(number))
 		claim = {}
 		if claim_token:
 			try:
@@ -670,9 +738,11 @@ def record(repo, number, head, claim_token=None, result=None):
 				raise ValueError("review claim was superseded; refusing stale completion") from None
 			if claim.get("kind", REVIEW) != REVIEW:
 				raise ValueError("record completes a review; a follow-up is closed with ack")
+		elif isinstance(existing_claim, dict) and existing_claim.get("state") != "released" and existing_claim.get("head") == head:
+			raise ValueError("--claim is required while a claim is active for this head")
 		# The review answered the threads it was handed, as the reviewer saw them,
 		# and any request for it that the claim saw.
-		if claim.get("token") == claim_token:
+		if claim_token and claim.get("token") == claim_token:
 			mark_seen(entry, number, claim.get("threads"))
 			mark_request(entry, number, claim.get("requested_at"))
 		close_round(entry, number, head)
@@ -783,12 +853,16 @@ def close_round(entry, number, head=None, round_number=None):
 
 
 def downgrade_refusal(prior, result):
-	"""A standing ready-to-merge is only replaced by a stated override."""
+	"""A standing ready-to-merge is only replaced by a stated, non-templated override."""
 	if (result.get("verdict") != ghreview.READY
-			and ghreview.standing_ready(prior, result.get("diff_fingerprint"))
-			and not str(result.get("verdict_override") or "").strip()):
-		return ("a ready-to-merge verdict stands for this unchanged PR diff; the report must carry "
-			"verdict_override saying why it no longer holds")
+			and ghreview.standing_ready(prior, result.get("diff_fingerprint"))):
+		override = result.get("verdict_override")
+		if not isinstance(override, str) or not override.strip():
+			return ("a ready-to-merge verdict stands for this unchanged PR diff; the report must carry "
+				"verdict_override saying why it no longer holds")
+		if ghreview.templated(override):
+			return ("verdict_override looks like template text; name the newly verified defect "
+				"(path:line and what fails)")
 	return None
 
 
@@ -841,7 +915,7 @@ def completion_refusal(result, repo, number, head, acknowledgement=None):
 		return ("review did not read %d changed non-generated file(s): %s; review them and restage"
 			% (len(coverage["unreviewed"]), ", ".join(map(str, coverage["unreviewed"]))))
 	pending = sum(result.get(key) or 0 for key in ("staged", "carried", "notes")
-		if isinstance(result.get(key), int))
+		if isinstance(result.get(key), int) and not isinstance(result.get(key), bool) and result.get(key) >= 0)
 	# As stage enforces: a reservation or a blocking issue the author never sees is not a verdict.
 	if verdict == ghreview.NEUTRAL and pending == 0:
 		return "neutral needs at least one pending comment; stage the reservation or record ready-to-merge"
@@ -1312,12 +1386,29 @@ def drop_numbers(repo, numbers, verdicts=False):
 		for key in ("claims", "blocked", "heads", "seen") + (pruned if verdicts else ()):
 			entry[key] = {n: value for n, value in (entry.get(key) or {}).items() if n not in drop}
 		entry["reviewed"] = [n for n in (entry.get("reviewed") or []) if str(n) not in drop]
+		if entry.get("prune_skip"):
+			entry["prune_skip"] = [n for n in entry["prune_skip"] if str(n) not in drop]
 		for number in drop:
 			hand_back(entry, number)
 		data[repo] = entry
 		state_mod.atomic_write(path, data)
 	for number in sorted(drop, key=int):
 		cleanup_worktrees(repo, int(number))
+
+
+def _mark_prune_skip(repo, numbers):
+	if not numbers:
+		return
+	path = state_mod.state_file(STATE_NAME)
+	with state_mod._locked(path):
+		data = state_mod.load(path)
+		entry = data.setdefault(repo, {})
+		skipped = list(entry.get("prune_skip") or [])
+		for n in numbers:
+			if n not in skipped:
+				skipped.append(n)
+		entry["prune_skip"] = skipped
+		state_mod.atomic_write(path, data)
 
 
 def tracked_numbers(entry):
@@ -1480,25 +1571,43 @@ def prune_closed(repo, cwd, now, skip=(), after=0):
 	The state file otherwise grows for the life of the repository. Retention
 	keeps a reopened pull request's verdict for a while. An open pull request
 	is never touched, whether or not it still requests a review; neither is
-	one GitHub cannot answer for. One run checks at most PRUNE_BATCH, starting
-	after `after` and wrapping, so every tracked number is reached in turn.
+	one GitHub cannot answer for (404s are marked skipped so they are not
+	re-queried forever). One run checks at most PRUNE_BATCH, starting after
+	`after` and wrapping, so every tracked number is reached in turn.
 	Returns (numbers dropped, last number checked).
 	"""
-	tracked = sorted(tracked_numbers(load_entry(repo)) - set(skip))
+	entry = load_entry(repo)
+	unprunable = set(entry.get("prune_skip") or ())
+	tracked = sorted(tracked_numbers(entry) - set(skip) - unprunable)
 	numbers = ([n for n in tracked if n > after] + [n for n in tracked if n <= after])[:PRUNE_BATCH]
-	stale = []
+	stale, not_found, last_checked = [], [], after
 	for number in numbers:
 		try:
 			closed = pr_closed_at(repo, number, cwd)
-		except (GhError, ValueError, TypeError):
+		except GhError as exc:
+			msg = str(exc)
+			if "HTTP 404" in msg or "Not Found" in msg:
+				not_found.append(number)
+				last_checked = number
+				continue
+			if ghreview.TRANSIENT_ERROR.search(msg) or "timed out" in msg.lower() or "rate limit" in msg.lower():
+				print(f"watch-review: stopping prune on transient/rate-limit error: {msg}", file=sys.stderr, flush=True)
+				break
+			last_checked = number
 			continue
+		except (ValueError, TypeError):
+			last_checked = number
+			continue
+		last_checked = number
 		if closed is not None and now - closed > CLOSED_RETENTION:
 			stale.append(number)
+	if not_found:
+		_mark_prune_skip(repo, not_found)
 	if stale:
 		drop_numbers(repo, stale, verdicts=True)
 		print("watch-review: pruned %s closed over %d days" % (
 			", ".join(f"{repo}#{n}" for n in stale), CLOSED_RETENTION // 86400), file=sys.stderr, flush=True)
-	return stale, (numbers[-1] if numbers else 0)
+	return stale, (last_checked if numbers else 0)
 
 
 def listing_commits(files):
@@ -1556,6 +1665,10 @@ def carry_ready(repo, number, head, cwd):
 		return None
 	try:
 		files = pr_files(repo, number, head, cwd)
+		if files is not None and len(files) >= ghreview.LISTING_CAP:
+			total = gh(["api", f"repos/{repo}/pulls/{number}", "--jq", ".changed_files"], cwd).strip()
+			if not total.isdigit() or int(total) > len(files):
+				return None
 	except (GhError, ValueError, TypeError, KeyError) as exc:
 		# One PR whose files cannot be read must not fail the tick: that starved
 		# every later PR, forever. It counts toward UNSTABLE_TRIES like a stale
@@ -1751,7 +1864,7 @@ def github_login(value):
 
 
 def owner_repo(value):
-	if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value or ""):
+	if not ghreview.REPO_RE.fullmatch(value or ""):
 		raise argparse.ArgumentTypeError("expected OWNER/REPO")
 	return value
 
@@ -1784,9 +1897,12 @@ def build_parser():
 	follow.add_argument("number", type=int)
 	follow.add_argument("--head", type=full_sha, help="full head SHA a manual pass is reviewing; counts a round")
 
-	directory(sub.add_parser("state", help="print heads, verdicts and parked heads"))
+	st = sub.add_parser("state", help="print heads, verdicts and parked heads")
+	directory(st)
+	st.add_argument("-R", "--repo", help="OWNER/REPO (skips git/gh repo lookup)")
 	rec = sub.add_parser("record", help="complete a review at its head")
 	directory(rec)
+	rec.add_argument("-R", "--repo", help="OWNER/REPO")
 	rec.add_argument("numbers", nargs=1, type=int)
 	rec.add_argument("--head", required=True, type=full_sha, help="full reviewed head SHA")
 	rec.add_argument("--result", required=True, help="JSON report emitted by ghreview.py stage")
@@ -1799,6 +1915,7 @@ def build_parser():
 			("await", "mark a finished review as waiting on the user's sign-off")):
 		command = sub.add_parser(operation, help=helptext)
 		directory(command)
+		command.add_argument("-R", "--repo", help="OWNER/REPO")
 		command.add_argument("number", type=int)
 		command.add_argument("--claim", required=True, type=claim_token)
 		if operation in ("start", "renew"):
@@ -1810,6 +1927,7 @@ def build_parser():
 	acknowledge.add_argument("--claim", required=True, type=claim_token)
 	block = sub.add_parser("block", help="park a head on a decision only the user can make")
 	directory(block)
+	block.add_argument("-R", "--repo", help="OWNER/REPO")
 	block.add_argument("number", type=int)
 	block.add_argument("--head", required=True, type=full_sha, help="full head SHA the claim was issued for")
 	block.add_argument("--reason", required=True, help="the decision the user must make")
@@ -1817,6 +1935,7 @@ def build_parser():
 	for operation in ("forget", "unblock"):
 		command = sub.add_parser(operation)
 		directory(command)
+		command.add_argument("-R", "--repo", help="OWNER/REPO (skips git/gh repo lookup)")
 		command.add_argument("numbers", nargs="+", type=int)
 	config = sub.add_parser("config", help="show or set this repository's watcher settings")
 	directory(config)
@@ -1859,7 +1978,7 @@ def main(argv):
 		print(json.dumps(watch(repo, args.number, args.head, time.time())))
 		return 0
 
-	repo, _ = identity(args.directory)
+	repo = resolve_repo(args)
 	if args.mode == "config":
 		print(json.dumps(set_config(repo, args.freshness), indent=1))
 		return 0

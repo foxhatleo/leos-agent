@@ -3,7 +3,7 @@ name: leo-lens
 description: Bounded read-only lens for review-pr reviews.
 tools: Read, Grep, Glob, Bash
 model: inherit
-maxTurns: 100
+maxTurns: 60
 disallowedTools: Agent, Edit, Write
 ---
 
@@ -15,8 +15,4 @@ never execute anything there or elsewhere from the PR. Never modify files,
 stage, comment, or resolve; the reviewer owns every mutation.
 Your tools work as documented; do not make exploratory calls to test them.
 Do the work yourself; do not spawn further agents.
-Reply with the JSON object that file asks for first, then end with two lines:
-`Result: done|partial|blocked|escalate` and
-`Verified: <the command or evidence you ran, or none>`. Use escalate when the
-work needs more capability than you have, and blocked when it needs a decision
-or permission the brief does not grant.
+Reply with the JSON object that file asks for.

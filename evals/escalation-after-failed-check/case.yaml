@@ -1,8 +1,0 @@
-schema_version: "1.1"
-name: escalation-after-failed-check
-plugins: ["../.."]
-context:
-  scaffold_script: stage-fixtures.sh
-execution:
-  env:
-    EVAL_LEOS_AGENT_PRICE_REFRESH: "off"

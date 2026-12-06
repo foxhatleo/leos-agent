@@ -46,6 +46,29 @@ class OpenCodeSkills(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(json.loads(out.stdout), opencode_skills.skills())
 
+    def test_handles_crlf_block_scalar_descriptions_and_per_skill_isolation(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp)
+            for name in ("install", *opencode_skills.OPENCODE_SKILLS):
+                d = fake / "skills" / name
+                d.mkdir(parents=True)
+                if name == "doctor":
+                    (d / "SKILL.md").write_bytes(
+                        b"---\r\nname: doctor\r\ndescription: >-\r\n  First line\r\n  second line.\r\n---\r\nBody\r\n"
+                    )
+                elif name == "handoff":
+                    (d / "SKILL.md").write_text("no frontmatter here\n", encoding="utf-8")
+                else:
+                    (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: ok\n---\nBody\n", encoding="utf-8")
+            loaded = {s["id"]: s for s in opencode_skills.skills(fake)}
+            self.assertEqual(loaded["doctor"]["description"], "First line second line.")
+            self.assertNotIn("handoff", loaded)
+            self.assertIn("review-pr", loaded)
+
+    def test_does_not_import_leo_install(self):
+        self.assertNotIn("leo-install.py", (ROOT / "scripts" / "opencode_skills.py").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

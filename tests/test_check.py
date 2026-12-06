@@ -39,7 +39,8 @@ class TestPluginRootLint(unittest.TestCase):
     def test_every_script_invocation_goes_through_the_placeholder(self):
         self.assertEqual(check.plugin_root_violations('python3 "<plugin-root>/scripts/doctor.py" --json\n'), [])
         for line in ("python3 /opt/leos-agent/scripts/doctor.py", "   python3 scripts/doctor.py --json",
-                     'python3 "$ROOT/scripts/doctor.py"'):
+                     'python3 "$ROOT/scripts/doctor.py"', "FOO=1 python3 scripts/doctor.py",
+                     "true && python3 scripts/doctor.py"):
             with self.subTest(line=line):
                 self.assertTrue(check.plugin_root_violations(line + "\n"))
 
@@ -155,7 +156,7 @@ class TestEmDashes(unittest.TestCase):
 
     def test_script_strings_fail_but_comments_and_named_detectors_do_not(self):
         root = tree(self, {"scripts/s.py": '"""Doc \u2015 string."""\n# a comment \u2014 here\nx = "ok"\n',
-                           "scripts/outcome.py": '_SEP = r"[:\u2014]"\n'})
+                           "scripts/ghreview.py": 'EM_DASHES = ("\u2014",)\n'})
         self.assertEqual(check.em_dash_problems(root), ["scripts/s.py:1: string literal holds an em dash; rewrite it"])
 
 
@@ -189,31 +190,6 @@ class TestTheGateFailsOnPlantedViolations(unittest.TestCase):
         self.assertIn("skills/doctor/SKILL.md: non-portable frontmatter ['allowed-tools']", failures[0])
         self.assertIn("skills/handoff/SKILL.md: builds a path from CLAUDE_PLUGIN_ROOT", failures[1])
 
-
-
-    def test_check_py_refuses_a_policy_edit_that_orphans_a_claude_drop(self):
-        with tempfile.TemporaryDirectory(prefix="leo check drop ") as tmp:
-            base = Path(tmp)
-            copy = base / "repo"
-            shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns(".git", ".claude", "__pycache__", "node_modules", "tests"))
-            policy = copy / "rules" / "preferences.md"
-            text = policy.read_text(encoding="utf-8")
-            self.assertIn("Do not copy history or repeat returned work.", text)
-            policy.write_text(text.replace("Do not copy history or repeat returned work.",
-                                           "Avoid copying history."), encoding="utf-8")
-            env = {**os.environ, "HOME": str(base / "home"), "LEOS_AGENT_LOCAL_PATH": str(base / "data"),
-                   "CLAUDE_CONFIG_DIR": str(base / "claude"), "CODEX_HOME": str(base / "codex"),
-                   "HERMES_HOME": str(base / "hermes"), "PI_CODING_AGENT_DIR": str(base / "pi"),
-                   "OPENCODE_CONFIG_DIR": str(base / "opencode"),
-                   "OPENCODE_CONFIG": str(base / "opencode" / "opencode.jsonc"),
-                   "XDG_CONFIG_HOME": str(base / "xdg"), "LEOS_AGENT_PRICE_REFRESH": "off",
-                   "PYTHONDONTWRITEBYTECODE": "1"}
-            env.pop("LEOS_AGENT_ROOT", None)
-            (base / "home").mkdir()
-            result = subprocess.run([sys.executable, str(copy / "scripts" / "check.py")], cwd=str(copy),
-                                    env=env, capture_output=True, text=True, timeout=120)
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("CLAUDE_DROP", result.stderr)
 
 
 class TestIdentifyingStringGate(unittest.TestCase):

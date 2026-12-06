@@ -29,8 +29,9 @@ containing `rules/preferences.md`.
    desired capability/cost tradeoff or available IDs are unclear.
 3. Recommend cheap for bounded factual/mechanical work, standard for ordinary
    diagnosis/implementation, and premium for difficult diagnosis, design, and
-   consequential review. Discourage parent-level except when premium is insufficient
-   and independent work justifies delegation; keep its model dynamic. Inspect reference matches without altering IDs:
+   consequential review; keep children capped at the parent's reference price
+   (parent-price isolation uses an explicit profile or inherits the parent model).
+   Inspect reference matches without altering IDs:
 
    ```
    python3 "<plugin-root>/scripts/pricing.py" resolve <model-id>

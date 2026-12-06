@@ -37,6 +37,15 @@ def without_opencode(path):
 
 
 class TestPackGuard(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="leo npm cache ")
+        self.addCleanup(self.tmp.cleanup)
+        cache = Path(self.tmp.name) / "npm-cache"
+        cache.mkdir()
+        env = mock.patch.dict(os.environ, {"npm_config_cache": str(cache)})
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_build_residue_is_refused(self):
         inventory = ["LICENSE", "package.json", "scripts/check.py", "scripts/__pycache__/check.cpython-312.pyc"]
         self.assertEqual(
@@ -55,14 +64,21 @@ class TestPackGuard(unittest.TestCase):
 
     def test_a_pack_missing_a_script_the_adapters_run_is_refused(self):
         # The Pi and OpenCode adapters start these, and every adapter fails
-        # open, so an install without one loses its policy or its completion
-        # rows without a single error anyone would see.
+        # open, so an install without one silently loses policy injection or
+        # the dispatch guard without an error anyone would see.
         inventory = set(publish_npm.pack_inventory())
-        for rel in ("scripts/emit_payload.py", "scripts/observe_agent.py", "scripts/outcome.py",
-                    "scripts/dispatch_guard.py", "scripts/harness_bridge.js"):
+        for rel in ("scripts/emit_payload.py", "scripts/dispatch_guard.py", "scripts/dispatch_log.py",
+                    "scripts/harness_bridge.js", "scripts/opencode_skills.py"):
             with self.subTest(missing=rel):
                 with self.assertRaisesRegex(publish_npm.ReleaseError, rel):
                     publish_npm.check_inventory(inventory - {rel})
+
+    def test_missing_relative_js_import_is_refused(self):
+        with tempfile.TemporaryDirectory(prefix="leo js import ") as tmp:
+            root = Path(tmp)
+            (root / "index.js").write_text('import { x } from "./scripts/missing.js";\n')
+            with self.assertRaisesRegex(publish_npm.ReleaseError, "missing.js"):
+                publish_npm.references(root, "index.js")
 
     def test_missing_license_is_refused(self):
         with self.assertRaises(publish_npm.ReleaseError):
@@ -83,7 +99,8 @@ class TestPackGuard(unittest.TestCase):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / name, target)
             (base / "config").mkdir()  # the installer never creates a harness config dir
-            env = {**os.environ, "LEOS_AGENT_ROOT": str(package),
+            (base / "home").mkdir()
+            env = {**os.environ, "HOME": str(base / "home"), "LEOS_AGENT_ROOT": str(package),
                    "OPENCODE_CONFIG_DIR": str(base / "config"),
                    "OPENCODE_CONFIG": str(base / "config" / "opencode.jsonc"),
                    "LEOS_AGENT_LOCAL_PATH": str(base / "data"),
@@ -104,6 +121,10 @@ class TestRegistryState(unittest.TestCase):
 
     def test_exact_version_present_is_a_noop(self):
         self._with_view(completed(0, stdout="10.1.0\n"))
+        self.assertEqual(publish_npm.registry_state("10.1.0"), "present")
+
+    def test_npm_stderr_notice_does_not_spoil_exact_version_match(self):
+        self._with_view(completed(0, stdout="10.1.0\n", stderr="npm notice New minor version available\n"))
         self.assertEqual(publish_npm.registry_state("10.1.0"), "present")
 
     def test_confirmed_404_allows_publishing(self):
@@ -361,26 +382,18 @@ class TestTheRequiredSetCoversWhatAdaptersRun(unittest.TestCase):
     # The calls index.js (OpenCode) and pi-extension.js (Pi) make, with the
     # events they send. pricing.py refresh is left out: it is network-only.
     CALLS = (
+        ("opencode", "emit_payload.py", [], {"hook_event_name": "SessionStart"}),
         ("opencode", "dispatch_guard.py", ["--json"], {
             "tool_name": "task", "session_id": "s-1", "call_id": "c-1", "parent_model": "example/parent",
-            "tool_input": {"subagent_type": "leo-cheap", "description": "d", "prompt": "Escalation from cheap: retry"},
+            "tool_input": {"subagent_type": "leo-cheap", "description": "d", "prompt": "run tests"},
             "native_profiles": {"leo-cheap": {"model": "example/cheap"}},
-        }),
-        ("opencode", "observe_agent.py", [], {
-            "hook_event_name": "SubagentStop", "tool_name": "task", "session_id": "s-1", "call_id": "c-1",
-            "agent": "leo-cheap", "result_text": "Result: done\nVerified: ran the tests",
-            "outcome_source": "tool-output", "reason": "opencode-tool-output",
         }),
         ("pi", "emit_payload.py", [], {"hook_event_name": "SessionStart"}),
         ("pi", "dispatch_guard.py", ["--json"], {
             "tool_name": "subagent", "toolCallId": "t-1", "parent_model": "example-parent",
-            "tool_input": {"agent": "leo-cheap", "task": "Escalation from cheap: retry"},
+            "tool_input": {"agent": "leo-cheap", "task": "run tests"},
         }),
-        ("pi", "observe_agent.py", [], {
-            "hook_event_name": "SubagentStop", "tool_name": "subagent", "toolCallId": "t-1", "agent": "leo-cheap",
-            "result_text": "Result: done\nVerified: ran the tests", "status": None, "usage": None,
-            "reason": "pi-tool-result",
-        }),
+        ("claude", "session_models.py", [], {"hook_event_name": "PostModelSwitch", "session_id": "s-1", "model": "opus"}),
     )
 
     def test_every_file_an_adapter_call_touches_is_required(self):
@@ -409,11 +422,11 @@ class TestTheRequiredSetCoversWhatAdaptersRun(unittest.TestCase):
                 )
                 with self.subTest(harness=harness, script=script):
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertTrue(result.stdout.strip(), result.stderr)
+                    self.assertTrue(result.stdout.strip() or script == "session_models.py", result.stderr)
                 touched.update(json.loads(log.read_text(encoding="utf-8")))
         # The hook really saw the run, not an empty set that would pass anything.
-        self.assertLessEqual({"scripts/emit_payload.py", "scripts/observe_agent.py", "scripts/outcome.py",
-                              "scripts/dispatch_guard.py", "rules/preferences.md"}, touched)
+        self.assertLessEqual({"scripts/emit_payload.py", "scripts/dispatch_guard.py", "scripts/dispatch_log.py",
+                              "scripts/session_models.py", "rules/preferences.md"}, touched)
         self.assertEqual(sorted(touched - publish_npm.required_files()), [])
 
 

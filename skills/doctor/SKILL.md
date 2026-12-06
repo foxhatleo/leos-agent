@@ -26,31 +26,31 @@ in use, with any hand amendments. Its `tier_ladder` notes, which are not
 issues, name a tier with no reference price, adjacent tiers on one model
 (escalating between them changes only the label), and a lower tier priced
 above the next. It reads settings key-scoped to report forced
-subagent models, the advisor and the opt-in cost status line on Claude, Bash-rewriting output compressors
-such as rtk on every harness, with how they interact with dispatch, and the
-cross-model review lens: whether it is enabled, its peer CLI, and whether that
-CLI is on PATH. Its login is checked only when a review runs the lens. These
+subagent models, the advisor and any legacy leos-agent `statusLine` on Claude,
+Bash-rewriting output compressors such as rtk on every harness, with how they
+interact with dispatch, and the cross-model review lens: whether it is enabled,
+its peer CLI, and whether that CLI is on PATH. It also checks `$HERMES_HOME/config.yaml`
+so a global Hermes `delegation.model` priced above its main model is flagged. Its login is checked only when a review runs the lens. These
 are disk checks, **not proof of runtime activation**.
 A named model can still be unavailable to the user's provider or organization.
 A configured native agent can be shadowed by a higher-priority project agent.
 
 Verify runtime evidence available in this session:
 
-- Claude: enabled plugin and SessionStart output; native hook diagnostics;
-  any forced model setting. Child transcript observations establish actual
-  response models where available.
+- Claude: enabled plugin, SessionStart output, native hook diagnostics, and
+  any forced model or legacy `statusLine` setting.
 - Codex: enabled plugin, its separate hooks-codex.json, and trusted current
   definitions in `/hooks`. Native profile model precedence overrides spawn
   choices; do not confuse successful rendering with hook execution.
-- Cursor: native rule and installed user agents; Hooks diagnostics for
-  subagentStart with the resolved child model. No global ~/.cursor/rules
-  folder is assumed to load.
+- Cursor: native `rules/preferences.md` rule and portable skills from the
+  plugin (best-effort; no hooks or generated user agent copies). No global
+  `~/.cursor/rules` folder is assumed to load.
 - OpenCode: live plugin entry and rendered instruction registered in the
   active JSON/JSONC config; installed native agents and copied skill paths.
   On OpenCode 2, `opencode.policy_delivery` names the plugin's context hook:
   `instructions` entries are not loaded. OpenCode 1 before 1.4 cannot load it.
-- Hermes: registered skills and frozen policy section; observe global
-  delegation-model limitations and API-model diagnostics.
+- Hermes: registered skills, injected policy section, and static
+  `delegation.model` reference-price check against `config.yaml`.
 - Pi: loaded extension, one skills discovery source, and cached policy body;
   subagent model control depends on the installed subagent extension.
 

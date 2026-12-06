@@ -103,7 +103,11 @@ def references(root, rel):
 				found.add(f"scripts/{name.strip()}.py")
 	if path.suffix == ".js":
 		base = posixpath.dirname(rel)
-		found.update(posixpath.normpath(posixpath.join(base, spec)) for spec in JS_IMPORT.findall(text))
+		for spec in JS_IMPORT.findall(text):
+			target = posixpath.normpath(posixpath.join(base, spec))
+			if not (root / target).is_file():
+				raise ReleaseError(f"{rel}: relative JS import {spec!r} resolves to {target!r}, which does not exist")
+			found.add(target)
 	return {ref for ref in found if (root / ref).is_file()}
 
 
@@ -185,10 +189,11 @@ def registry_state(version, npm="npm"):
 	auth failure or a registry outage must not be read as "absent, publish it".
 	"""
 	viewed = run([npm, "view", f"{PACKAGE}@{version}", "version"])
+	stdout = viewed.stdout.strip()
 	output = (viewed.stdout + viewed.stderr).strip()
 	if viewed.returncode == 0:
-		if output != version:
-			raise ReleaseError(f"npm returned {output!r}, not the exact version {version!r}")
+		if stdout != version:
+			raise ReleaseError(f"npm returned {stdout!r}, not the exact version {version!r}")
 		return "present"
 	if "E404" in output or "404 Not Found" in output:
 		return "absent"
