@@ -1,6 +1,6 @@
 {
   "name": "leos-agent",
-  "version": "12.2026120600.0",
+  "version": "13.2026120600.0",
   "description": "Portable PR review, single-thread review watching, session handoffs, and local usage diagnostics across coding harnesses.",
   "type": "module",
   "main": "index.js",
