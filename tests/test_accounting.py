@@ -118,6 +118,18 @@ class SharedRules(unittest.TestCase):
         codex = accounting.event_usage({"input_tokens": 3, "cached_input_tokens": 2, "output_tokens": 1,
                                         "reasoning_output_tokens": 9})
         self.assertEqual(codex, {"input": 1, "output": 1, "cache_read": 2})
+        # Cache write subtraction still runs when cache_read is omitted.
+        codex_write_only = accounting.event_usage({"input_tokens": 100, "cache_write_input_tokens": 20, "output_tokens": 5})
+        self.assertEqual(codex_write_only, {"input": 80, "cache_write": 20, "output": 5})
+        # Nested OpenAI prompt_tokens_details / input_tokens_details cached_tokens.
+        self.assertEqual(
+            accounting.event_usage({"prompt_tokens": 50, "prompt_tokens_details": {"cached_tokens": 40}, "completion_tokens": 2}),
+            {"input": 10, "cache_read": 40, "output": 2},
+        )
+        self.assertEqual(
+            accounting.event_usage({"input_tokens": 50, "input_tokens_details": {"cached_tokens": 35}, "output_tokens": 2}),
+            {"input": 15, "cache_read": 35, "output": 2},
+        )
         self.assertEqual(accounting.event_usage({"prompt_tokens": 50, "cached_tokens": 40, "completion_tokens": 2.0}),
                          {"input": 10, "cache_read": 40, "output": 2})
         self.assertEqual(accounting.event_usage({"input": 7, "output": 1}), {"input": 7, "output": 1})
@@ -132,9 +144,30 @@ class SharedRules(unittest.TestCase):
         sonnet = pricing.resolve("claude-sonnet-5", CATALOG)
         low, high, unpriced = accounting.reference_range(sonnet, {"input": 1000, "output": 100})
         self.assertEqual((float(low), float(high), unpriced), (0.0045, 0.00825, 0))
+        # When prompt_tokens is supplied, the matching threshold tier is chosen.
+        low, high, unpriced = accounting.reference_range(sonnet, {"input": 1000, "output": 100}, prompt_tokens=1000)
+        self.assertEqual((float(low), float(high), unpriced), (0.0045, 0.0045, 0))
+        low, high, unpriced = accounting.reference_range(sonnet, {"input": 250000, "output": 100}, prompt_tokens=250000)
+        self.assertEqual((float(low), float(high), unpriced), (1.50225, 1.50225, 0))
+        # Missing cache rate falls back to prompt rate, aligned with pricing._rate().
         luna = pricing.resolve("gpt-5.6-luna", CATALOG)
         low, high, unpriced = accounting.reference_range(luna, {"input": 1000, "cache_read": 2000, "output": 10})
-        self.assertEqual((float(low), float(high), unpriced), (0.00054, 0.00054, 2000))
+        self.assertEqual((float(low), float(high), unpriced), (0.00154, 0.00154, 0))
+        # 1h ephemeral cache write rate uses input_cache_write_1h when priced, else input_cache_write / prompt.
+        cat_1h = {"schema": 1, "models": [{
+            "id": "anthropic/claude-haiku-5.5",
+            "pricing": {"prompt": "0.0000001", "completion": "0.0000005",
+                        "input_cache_write": "0.000000125", "input_cache_write_1h": "0.0000002",
+                        "overrides": [{"min_prompt_tokens": 100000, "prompt": "0.0000005",
+                                       "completion": "0.0000025", "input_cache_write": "0.000000625",
+                                       "input_cache_write_1h": "0.000001"}]},
+        }]}
+        haiku = pricing.resolve("claude-haiku-5.5", cat_1h)
+        low, high, unpriced = accounting.reference_range(
+            haiku, {"input": 100, "cache_write": 400, "cache_write_1h": 1000, "output": 20}, prompt_tokens=1500
+        )
+        self.assertAlmostEqual(float(low), 100 * 1e-7 + 400 * 1.25e-7 + 1000 * 2e-7 + 20 * 5e-7)
+        self.assertEqual((low, unpriced), (high, 0))
         unknown = pricing.resolve("private-local-model", CATALOG)
         self.assertEqual(accounting.reference_range(unknown, {"input": 5, "output": 5})[2], 10)
 

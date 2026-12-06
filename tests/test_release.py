@@ -37,6 +37,15 @@ def without_opencode(path):
 
 
 class TestPackGuard(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="leo npm cache ")
+        self.addCleanup(self.tmp.cleanup)
+        cache = Path(self.tmp.name) / "npm-cache"
+        cache.mkdir()
+        env = mock.patch.dict(os.environ, {"npm_config_cache": str(cache)})
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_build_residue_is_refused(self):
         inventory = ["LICENSE", "package.json", "scripts/check.py", "scripts/__pycache__/check.cpython-312.pyc"]
         self.assertEqual(
@@ -83,7 +92,8 @@ class TestPackGuard(unittest.TestCase):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / name, target)
             (base / "config").mkdir()  # the installer never creates a harness config dir
-            env = {**os.environ, "LEOS_AGENT_ROOT": str(package),
+            (base / "home").mkdir()
+            env = {**os.environ, "HOME": str(base / "home"), "LEOS_AGENT_ROOT": str(package),
                    "OPENCODE_CONFIG_DIR": str(base / "config"),
                    "OPENCODE_CONFIG": str(base / "config" / "opencode.jsonc"),
                    "LEOS_AGENT_LOCAL_PATH": str(base / "data"),

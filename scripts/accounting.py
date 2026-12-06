@@ -48,6 +48,14 @@ def claude_values(usage):
     return tuple(count(usage.get(key)) for key in CLAUDE_USAGE_KEYS)
 
 
+def claude_cache_write_1h(usage):
+    """1h ephemeral cache-write tokens inside a Claude usage dict, or 0."""
+    if not isinstance(usage, dict):
+        return 0
+    cc = usage.get("cache_creation")
+    return count(cc.get("ephemeral_1h_input_tokens")) if isinstance(cc, dict) else 0
+
+
 def keep_largest(prior, values):
     """Merge one more snapshot of a request: snapshots are cumulative, so each category keeps its largest."""
     return tuple(max(a, b) for a, b in zip(prior, values)) if prior else tuple(values)
@@ -133,8 +141,24 @@ def event_usage(mapping):
             if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                 out[field], source[field] = value, key
                 break
-    if "input" in out and source.get("cache_read") in INCLUSIVE_CACHE_KEYS:
-        out["input"] = codex_request((out["input"], out["cache_read"], out.get("cache_write", 0), 0))[0]
+    if "cache_read" not in out:
+        for details_key in ("input_tokens_details", "prompt_tokens_details"):
+            details = mapping.get(details_key)
+            if isinstance(details, dict):
+                value = details.get("cached_tokens")
+                if isinstance(value, float) and value.is_integer():
+                    value = int(value)
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                    out["cache_read"], source["cache_read"] = value, "cached_tokens"
+                    break
+    if "input" in out:
+        read_sub = out.get("cache_read", 0) if source.get("cache_read") in INCLUSIVE_CACHE_KEYS else 0
+        write_sub = out.get("cache_write", 0) if (
+            source.get("cache_write") == "cache_write_input_tokens"
+            or source.get("cache_read") in INCLUSIVE_CACHE_KEYS
+        ) else 0
+        if read_sub or write_sub:
+            out["input"] = codex_request((out["input"], read_sub, write_sub, 0))[0]
     return out or None
 
 
@@ -149,25 +173,50 @@ def add_usage(total, part):
     return total
 
 
-def reference_range(match, amounts):
-    """(low, high, unpriced) for token `amounts` keyed by TOKEN_KEYS, at one catalog match.
+PRICE_CATEGORIES = (
+    ("input", "prompt"),
+    ("cache_read", "input_cache_read"),
+    ("cache_write", "input_cache_write"),
+    ("cache_write_1h", "input_cache_write_1h"),
+    ("output", "completion"),
+)
 
-    Each category is priced at the base rate and at every conditional rate row,
-    a row's missing rate falling back to the base, so conditional pricing gives
-    a range. A category whose rate is missing or invalid in any row is unpriced:
-    its tokens add to `unpriced` and nothing to the range. low and high are
-    Decimal USD. A reference estimate from public catalog prices, never a bill.
+
+def reference_range(match, amounts, prompt_tokens=None):
+    """(low, high, unpriced) for token `amounts` keyed by TOKEN_KEYS (plus optional cache_write_1h), at one catalog match.
+
+    Aligned with pricing._rate(): a model that lists no rate for a cache
+    category anywhere falls back to its prompt rate (and missing
+    input_cache_write_1h falls back to input_cache_write when priced, else
+    prompt). When `prompt_tokens` is given and overrides are prompt-size
+    thresholds, the matching tier is selected instead of taking the full range.
+    low and high are Decimal USD. A reference estimate from public catalog
+    prices, never a bill.
     """
     import pricing
     from decimal import Decimal
     base = match.pricing
-    rows = [base] + list(base.get("overrides", []))
+    overrides = [v for v in (base.get("overrides") or []) if isinstance(v, dict)]
+    rows = [base] + overrides
+    if prompt_tokens is not None and not isinstance(prompt_tokens, bool) and isinstance(prompt_tokens, int) and prompt_tokens >= 0:
+        steps = pricing._steps(match)
+        if steps is not None:
+            active = base
+            for threshold, override in steps:
+                if threshold <= prompt_tokens:
+                    active = override
+            rows = [active]
+    cached = pricing._cached(match)
+    has_1h = any("input_cache_write_1h" in row for row in [base] + overrides)
     low, high, unpriced = Decimal(0), Decimal(0), 0
-    for key, rate_key in zip(TOKEN_KEYS, RATE_KEYS):
+    for key, rate_key in PRICE_CATEGORIES:
         amount = count(amounts.get(key))
         if not amount:
             continue
-        rates = [pricing.decimal(row.get(rate_key, base.get(rate_key))) for row in rows]
+        effective_key = rate_key
+        if rate_key == "input_cache_write_1h" and not has_1h:
+            effective_key = "input_cache_write" if "input_cache_write" in cached else "prompt"
+        rates = [pricing._rate(row, base, effective_key, cached) for row in rows]
         if None in rates:
             unpriced += amount
             continue

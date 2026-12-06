@@ -127,7 +127,7 @@ def apply(path, original, text):
     tx = install_transaction.Transaction(backup_path())
     tx.stage(path, text.encode("utf-8"))
     for staged, (before, _, _) in tx.changes.items():
-        if before != original:
+        if (before if before is not None else b"") != (original if original is not None else b""):
             raise Refused(f"{staged} changed while it was being edited; nothing was written")
     tx.commit()
     return tx.backup if tx.changes else None

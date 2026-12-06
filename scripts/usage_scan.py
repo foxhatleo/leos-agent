@@ -40,19 +40,29 @@ def source_paths(env=None, home=None):
         return settings_probe.config_dir(harness, env, home)
 
     data = os.path.expanduser(env.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share"))
+    opencode_db = env.get("OPENCODE_DB")
+    if opencode_db:
+        opencode_db = os.path.expanduser(opencode_db)
     return {
         "claude": os.path.join(config("claude"), "projects"),
         "codex": os.path.join(config("codex"), "sessions"),
         # OpenCode joins a relative OPENCODE_DB under its data directory and
         # uses an absolute one as is; ":memory:" leaves no file to read.
-        "opencode": os.path.join(data, "opencode", env.get("OPENCODE_DB") or "opencode.db"),
+        "opencode": os.path.join(data, "opencode", opencode_db or "opencode.db"),
         "cursor": config("cursor"),
         "hermes": config("hermes"),
         "pi": os.path.join(config("pi"), "sessions"),
     }
 
 
-SOURCES = source_paths()
+_IMPORT_SOURCES = source_paths()
+SOURCES = dict(_IMPORT_SOURCES)
+
+
+def _source(name):
+    if SOURCES.get(name) != _IMPORT_SOURCES.get(name):
+        return SOURCES[name]
+    return source_paths()[name]
 
 DURATION_RE = re.compile(r"^(\d+)([hdw])$")
 _SECONDS = {"h": 3600, "d": 86400, "w": 604800}
@@ -129,15 +139,20 @@ def _blank():
 
 def new_scan():
     return {"buckets": _blank(), "models": collections.Counter(), "model_usage": {},
-            "sessions": set(), "diagnostics": collections.Counter()}
+            "sessions": set(), "diagnostics": collections.Counter(),
+            "_requests": collections.defaultdict(list)}
 
 
-def add_usage(out, bucket, model, values, session):
+def add_usage(out, bucket, model, values, session, write_1h=0):
     model = model if isinstance(model, str) and model else "unknown"
-    out["buckets"][bucket].add(*values)
-    out["model_usage"].setdefault(model, _blank())[bucket].add(*values)
+    inp, read, write, output = (count(v) for v in values)
+    out["buckets"][bucket].add(inp, read, write, output)
+    out["model_usage"].setdefault(model, _blank())[bucket].add(inp, read, write, output)
     out["models"][model] += 1
     out["sessions"].add(session)
+    if "_requests" in out:
+        w1h = min(write, count(write_1h)) if write else 0
+        out["_requests"][model].append((inp, read, write - w1h, w1h, output))
 
 
 def finish(out):
@@ -146,13 +161,19 @@ def finish(out):
     out["diagnostics"] = dict(out["diagnostics"])
     out["model_usage"] = {model: {role: total.as_dict() for role, total in buckets.items()}
                           for model, buckets in out["model_usage"].items()}
+    if "_requests" in out:
+        out["_requests"] = dict(out["_requests"])
     return out
 
 
-def records(path, out):
+def records(path, out, include=None):
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
             for line in handle:
+                if not line.strip():
+                    continue
+                if include is not None and not any(token in line for token in include):
+                    continue
                 try:
                     rec = json.loads(line)
                     if isinstance(rec, dict):
@@ -175,14 +196,14 @@ def in_window(rec, since, out):
 
 def scan_claude(since, root=None):
     """~/.claude/projects/<slug>/*.jsonl plus <session>/subagents/**/agent-*.jsonl."""
-    root = root or SOURCES["claude"]
+    root = root or _source("claude")
     out = new_scan()
     out.update({"dispatches": [], "agent_types": collections.Counter(),
                 "compactions": 0, "precompact_tokens": 0})
     if not os.path.isdir(root):
         return None
 
-    seen, dispatch_seen, advisor_calls = {}, set(), {}
+    seen, seen_1h, dispatch_seen, advisor_calls = {}, {}, set(), {}
     for project in sorted(os.listdir(root)):
         base = os.path.join(root, project)
         if not os.path.isdir(base):
@@ -200,19 +221,19 @@ def scan_claude(since, root=None):
             except OSError:
                 continue
             before = len(seen)
-            _scan_claude_file(path, bucket, since, out, seen, dispatch_seen, advisor_calls)
+            _scan_claude_file(path, bucket, since, out, seen, seen_1h, dispatch_seen, advisor_calls)
             if bucket == "subagent" and len(seen) > before:
                 out["agent_types"][_agent_type(path)] += 1
-    for bucket, model, values, session in seen.values():
-        add_usage(out, bucket, model, values, session)
+    for key, (bucket, model, values, session) in seen.items():
+        add_usage(out, bucket, model, values, session, write_1h=seen_1h.get(key, 0))
     out["agent_types"] = dict(out["agent_types"])
     if advisor_calls:
         out["advisor_calls"] = sum(advisor_calls.values())
     return finish(out)
 
 
-def _scan_claude_file(path, bucket, since, out, seen, dispatch_seen, advisor_calls):
-    for index, rec in enumerate(records(path, out)):
+def _scan_claude_file(path, bucket, since, out, seen, seen_1h, dispatch_seen, advisor_calls):
+    for index, rec in enumerate(records(path, out, include=("assistant", "compact_boundary"))):
         if rec.get("type") != "assistant" and rec.get("subtype") != "compact_boundary":
             continue
         if not in_window(rec, since, out):
@@ -245,25 +266,36 @@ def _scan_claude_file(path, bucket, since, out, seen, dispatch_seen, advisor_cal
             continue
         session = rec.get("sessionId") or path
         _merge(seen, key, bucket, message.get("model"), values, session)
+        w1h = accounting.claude_cache_write_1h(message.get("usage"))
+        if w1h:
+            seen_1h[key] = max(seen_1h.get(key, 0), w1h)
         # Advisor sub-inferences are billed at the advisor's rates and are not
         # in the top-level counters; usage.iterations carries them per model.
-        advisors, calls = collections.defaultdict(lambda: (0, 0, 0, 0)), 0
+        advisors, advisors_1h, calls = collections.defaultdict(lambda: (0, 0, 0, 0)), collections.defaultdict(int), 0
         iterations = message["usage"].get("iterations")
         for item in iterations if isinstance(iterations, list) else []:
             if isinstance(item, dict) and item.get("type") == "advisor_message":
                 model = item.get("model") if isinstance(item.get("model"), str) and item.get("model") else "unknown"
                 advisors[model] = tuple(a + b for a, b in zip(advisors[model], accounting.claude_values(item)))
+                advisors_1h[model] += accounting.claude_cache_write_1h(item)
                 calls += 1
         for model, values in advisors.items():
-            _merge(seen, (key, "advisor", model), bucket, model, values, session)
+            akey = (key, "advisor", model)
+            _merge(seen, akey, bucket, model, values, session)
+            if advisors_1h[model]:
+                seen_1h[akey] = max(seen_1h.get(akey, 0), advisors_1h[model])
         if calls:
             advisor_calls[key] = max(advisor_calls.get(key, 0), calls)
 
 
 def _merge(seen, key, bucket, model, values, session):
     if key in seen:
-        old_bucket, model, previous, session = seen[key]
-        seen[key] = old_bucket, model, accounting.keep_largest(previous, values), session
+        old_bucket, old_model, previous, old_session = seen[key]
+        if old_model in (None, "", "<synthetic>") and model not in (None, "", "<synthetic>"):
+            chosen_model = model
+        else:
+            chosen_model = old_model
+        seen[key] = old_bucket, chosen_model, accounting.keep_largest(previous, values), old_session or session
     else:
         seen[key] = bucket, model, values, session
 
@@ -279,7 +311,7 @@ def _agent_type(path):
 
 
 def scan_codex(since, root=None):
-    root = root or SOURCES["codex"]
+    root = root or _source("codex")
     roots = [root]
     if os.path.basename(os.path.normpath(root)) == "sessions":
         roots.append(os.path.join(os.path.dirname(os.path.normpath(root)), "archived_sessions"))
@@ -290,6 +322,11 @@ def scan_codex(since, root=None):
     paths = {path for directory in roots for path in glob.glob(os.path.join(directory, "**", "rollout-*.jsonl"), recursive=True)}
     out["coverage"] = "Local rollout JSONL files in sessions and archived_sessions; other history formats are not measured."
     for path in sorted(paths):
+        try:
+            if os.path.getmtime(path) < since:
+                continue
+        except OSError:
+            continue
         deltas, model, bucket = accounting.CodexDeltas(), None, "main"
         for rec in records(path, out):
             payload = rec.get("payload")
@@ -311,9 +348,14 @@ def scan_codex(since, root=None):
                 continue
             # Every event steps the baseline, pre-window ones included.
             delta, gap = deltas.step(payload)
+            has_usage = delta is not None and any(delta)
+            if not gap and not has_usage:
+                continue
+            if not in_window(rec, since, out):
+                continue
             if gap:
                 out["diagnostics"][gap] += 1
-            if delta is None or not in_window(rec, since, out) or not any(delta):
+            if not has_usage:
                 continue
             inp, read, write, _output = delta
             if read + write > inp:
@@ -324,7 +366,7 @@ def scan_codex(since, root=None):
 
 def scan_opencode(since, db=None):
     """Use message-time usage, never whole-session totals filtered by last update."""
-    db = db or SOURCES["opencode"]
+    db = db or _source("opencode")
     if not os.path.isfile(db):
         return None
     import sqlite3
@@ -355,21 +397,27 @@ def scan_opencode(since, db=None):
                         continue
                     if not isinstance(message, dict):
                         continue
-                    role = message.get("type") if table == "session_message" else message.get("role")
-                    # In v2 the type is a separate column, omitted from data.
-                    if table == "session_message":
-                        role = stored_type
+                    role = (stored_type or message.get("type")) if table == "session_message" else message.get("role")
                     if role != "assistant":
                         continue
+                    seen.add(message_id)
                     tokens = message.get("tokens")
                     if not isinstance(tokens, dict):
                         out["diagnostics"]["missing_usage"] += 1
                         continue
-                    seen.add(message_id)
-                    cache = tokens.get("cache") or {}
-                    model_ref = message.get("model") or {}
-                    model = message.get("modelID") or model_ref.get("id")
-                    provider = message.get("providerID") or model_ref.get("providerID")
+                    raw_cache = tokens.get("cache")
+                    cache = raw_cache if isinstance(raw_cache, dict) else {}
+                    raw_model = message.get("model")
+                    model_ref = raw_model if isinstance(raw_model, dict) else {}
+                    model_id = message.get("modelID")
+                    ref_id = model_ref.get("id")
+                    model = (model_id if isinstance(model_id, str) and model_id else
+                             ref_id if isinstance(ref_id, str) and ref_id else
+                             raw_model if isinstance(raw_model, str) and raw_model else None)
+                    provider_id = message.get("providerID")
+                    ref_provider = model_ref.get("providerID")
+                    provider = (provider_id if isinstance(provider_id, str) and provider_id else
+                                ref_provider if isinstance(ref_provider, str) and ref_provider else None)
                     if model and provider and "/" not in model:
                         model = provider + "/" + model
                     # OpenCode stores output excluding reasoning; sum them once.
@@ -414,9 +462,9 @@ def scan_ccusage(agent, since, which=None, run=None):
             "--since", time.strftime("%Y%m%d", time.gmtime(since))]
     env = dict(os.environ)
     if agent == "pi":
-        argv += ["--pi-path", SOURCES["pi"]]
+        argv += ["--pi-path", _source("pi")]
     elif agent == "hermes":
-        env["HERMES_HOME"] = SOURCES["hermes"]
+        env["HERMES_HOME"] = _source("hermes")
     try:
         done = (run or subprocess.run)(argv, stdin=subprocess.DEVNULL, capture_output=True, env=env,
                                        timeout=CCUSAGE_TIMEOUT)
@@ -503,14 +551,48 @@ def routing_compliance(dispatches):
     }
 
 
-def reference_cost(model, buckets, catalog):
+def reference_cost(model, buckets, catalog, requests=None):
     import pricing
+    from decimal import Decimal
     amounts = {key: sum(role[key] for role in buckets.values()) for key in TOKEN_KEYS}
     if model in INTERNAL_MODELS:
         return {"requested": model, "status": "internal", "reference_model": None,
                 "minimum_usd": 0.0, "maximum_usd": 0.0, "unpriced_tokens": sum(amounts.values())}
     match = pricing.resolve(model, catalog)
-    low, high, unpriced = accounting.reference_range(match, amounts)
+    if requests:
+        steps = pricing._steps(match) if match.model is not None else None
+        if steps is not None:
+            grouped = collections.defaultdict(lambda: [0, 0, 0, 0, 0])
+            for inp, read, write_5m, write_1h, output in requests:
+                prompt_tokens = inp + read + write_5m + write_1h
+                tier_key = 0
+                for threshold, _ in steps:
+                    if threshold <= prompt_tokens:
+                        tier_key = threshold
+                slot = grouped[tier_key]
+                slot[0] += inp
+                slot[1] += read
+                slot[2] += write_5m
+                slot[3] += write_1h
+                slot[4] += output
+            low, high, unpriced = Decimal(0), Decimal(0), 0
+            for tier_key, (inp, read, write_5m, write_1h, output) in grouped.items():
+                tier_amounts = {"input": inp, "cache_read": read, "cache_write": write_5m,
+                                "cache_write_1h": write_1h, "output": output}
+                part_low, part_high, part_unpriced = accounting.reference_range(
+                    match, tier_amounts, prompt_tokens=tier_key)
+                low += part_low
+                high += part_high
+                unpriced += part_unpriced
+        else:
+            req_amounts = {"input": sum(r[0] for r in requests),
+                           "cache_read": sum(r[1] for r in requests),
+                           "cache_write": sum(r[2] for r in requests),
+                           "cache_write_1h": sum(r[3] for r in requests),
+                           "output": sum(r[4] for r in requests)}
+            low, high, unpriced = accounting.reference_range(match, req_amounts)
+    else:
+        low, high, unpriced = accounting.reference_range(match, amounts)
     return {**match.report(), "minimum_usd": float(low), "maximum_usd": float(high), "unpriced_tokens": unpriced}
 
 
@@ -533,7 +615,10 @@ def output_compression(harness):
         return None
     if not probe.get("configured"):
         return None
-    return {"tools": sorted({row["tool"] for row in probe["found"]}),
+    tools = sorted({row["tool"] for row in probe["found"] if row.get("enabled") is not False})
+    if not tools:
+        return None
+    return {"tools": tools,
             "note": "Shell tool output is counted after compression; compare costs only with sessions under the same setup."}
 
 
@@ -565,11 +650,12 @@ def collect(since, only=None, catalog=None):
             report["harnesses"][name] = {"status": "unsupported", "reason": reason}
             continue
         if data is None:
-            report["harnesses"][name] = {"status": "no data", "looked_in": SOURCES[name]}
+            report["harnesses"][name] = {"status": "no data", "looked_in": _source(name)}
             continue
         if data.get("error"):
             data["status"] = "error"
         else:
+            requests_by_model = data.pop("_requests", {})
             buckets = data.pop("buckets")
             data.update({role: total.as_dict() for role, total in buckets.items()})
             main, sub = buckets["main"].raw(), buckets["subagent"].raw()
@@ -577,7 +663,10 @@ def collect(since, only=None, catalog=None):
                 data["subagent_token_share"] = None  # ccusage does not split them
             else:
                 data["subagent_token_share"] = round(sub / (main + sub), 3) if main + sub else 0
-            data["reference_cost"] = {model: reference_cost(model, usage, catalog) for model, usage in data["model_usage"].items()}
+            data["reference_cost"] = {
+                model: reference_cost(model, usage, catalog, requests=requests_by_model.get(model))
+                for model, usage in data["model_usage"].items()
+            }
             data["status"] = "partial" if data.get("diagnostics") else "ok"
             compression = output_compression(name)
             if compression:

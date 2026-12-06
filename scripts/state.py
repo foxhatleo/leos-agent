@@ -36,12 +36,13 @@ import tempfile
 
 
 def _data_root():
-    return os.environ.get("LEOS_AGENT_LOCAL_PATH") or os.path.join(os.path.expanduser("~"), ".leos-agent-local")
+    override = os.environ.get("LEOS_AGENT_LOCAL_PATH")
+    return os.path.expanduser(override) if override else os.path.join(os.path.expanduser("~"), ".leos-agent-local")
 
 
 def state_file(name):
-    if "/" in name or "\\" in name or ".." in name or os.path.isabs(name):
-        sys.exit(f"state: {name!r} is not a valid state name (no slashes, no .., not absolute)")
+    if not name or name == "." or "/" in name or "\\" in name or ".." in name or os.path.isabs(name):
+        sys.exit(f"state: {name!r} is not a valid state name (must be non-empty, not '.', no slashes, no .., not absolute)")
     root = _data_root()
     # 0700: the root holds handoffs and per-repo state — project context that
     # is nobody else's business on a shared machine. Applies on creation only;
@@ -52,7 +53,9 @@ def state_file(name):
 
 @contextlib.contextmanager
 def _locked(path):
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    path = os.fspath(path)
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, mode=0o700, exist_ok=True)
     fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -64,7 +67,7 @@ def _locked(path):
 
 def load(path):
     try:
-        with open(path) as fh:
+        with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
     except FileNotFoundError:
         return {}
@@ -91,17 +94,22 @@ def deep_merge(base, patch):
 
 
 def atomic_write(path, data):
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
+    path = os.fspath(path)
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=parent, suffix=".tmp")
     try:
-        with os.fdopen(fd, "w") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=1, sort_keys=True)
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
     except BaseException:
-        os.unlink(tmp)
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
         raise
 
 

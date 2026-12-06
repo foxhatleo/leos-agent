@@ -44,6 +44,8 @@ VERSIONED = tag_release.VERSIONED
 REPO_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
             "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_GRAFT_FILE",
             "GIT_SHALLOW_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE")
+ISOLATE_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+_MISSING = object()
 _inherited = {}
 
 
@@ -51,16 +53,24 @@ def setUpModule():
     for name in REPO_ENV:
         if name in os.environ:
             _inherited[name] = os.environ.pop(name)
+    for name, value in ISOLATE_ENV.items():
+        _inherited[name] = os.environ.get(name, _MISSING)
+        os.environ[name] = value
 
 
 def tearDownModule():
-    os.environ.update(_inherited)
+    for name, value in _inherited.items():
+        if value is _MISSING:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
     _inherited.clear()
 
 
 def git(*args, cwd, check=True):
     result = subprocess.run(
-        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+         "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
         cwd=str(cwd), capture_output=True, text=True, check=False,
     )
     if check and result.returncode:
@@ -157,7 +167,8 @@ class ReleaseRepo(unittest.TestCase):
 
     def tag_release(self, clone, *extra):
         output = self.tmp / f"{clone.name}.output"
-        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        env = {k: v for k, v in os.environ.items() if k not in REPO_ENV}
+        env.update(ISOLATE_ENV, PYTHONDONTWRITEBYTECODE="1")
         env.pop("GITHUB_OUTPUT", None)
         result = subprocess.run(
             [sys.executable, str(clone / "scripts" / "tag-release.py"),
@@ -287,13 +298,35 @@ class TestALosingRunChangesNothing(ReleaseRepo):
         self.assertEqual(outputs, {})
         # The whole point of the atomic push: the branch did not move either.
         self.assertEqual(self.remote_refs(), before)
+        self.assertEqual(git("rev-parse", "HEAD", cwd=clone), before["refs/heads/main"])
+        self.assertEqual(git("tag", "--list", cwd=clone), "")
+        self.assertEqual(git("status", "--porcelain", cwd=clone), "")
 
     def test_a_push_failure_that_is_not_a_rejection_fails(self):
         clone = self.clone("runner")
+        before_sha = git("rev-parse", "HEAD", cwd=clone)
         result, outputs = self.tag_release(clone, "--remote", str(self.tmp / "missing.git"))
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("not a race", result.stderr)
         self.assertEqual(outputs, {})
+        self.assertEqual(git("rev-parse", "HEAD", cwd=clone), before_sha)
+        self.assertEqual(git("tag", "--list", cwd=clone), "")
+        self.assertEqual(git("status", "--porcelain", cwd=clone), "")
+
+    def test_a_local_tag_collision_leaves_working_tree_clean(self):
+        clone = self.clone("runner")
+        subprocess.run(
+            [sys.executable, str(clone / "scripts" / "bump.py")],
+            cwd=str(clone), check=True, capture_output=True,
+        )
+        version = json.loads((clone / "package.json").read_text(encoding="utf-8"))["version"]
+        git("checkout", "--quiet", "--", ".", cwd=clone)
+        git("tag", f"v{version}", cwd=clone)
+        result, _ = self.tag_release(clone)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("already exists in this checkout", result.stderr)
+        self.assertEqual(git("status", "--porcelain", cwd=clone), "")
+        self.assertIn(f"v{version}", git("tag", "--list", cwd=clone).splitlines())
 
 
 class TestNothingIsPushedUnverified(ReleaseRepo):
@@ -306,6 +339,7 @@ class TestNothingIsPushedUnverified(ReleaseRepo):
         self.assertEqual(outputs, {})
         self.assertEqual(self.remote_refs(), before)
         self.assertEqual(git("tag", "--list", cwd=clone), "")
+        self.assertEqual(git("status", "--porcelain", cwd=clone), "")
 
     def test_verification_runs_against_the_bumped_tree(self):
         # The failure a bump can introduce is a version string in a file bump.py

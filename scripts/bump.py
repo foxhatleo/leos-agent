@@ -69,8 +69,8 @@ def rewrite_json_version(text, old, new, label):
 
 
 def rewrite_yaml_version(text, old, new, label):
-	pattern = re.compile(r"(?m)^(version:\s*)" + re.escape(old) + r"\s*$")
-	updated, count = pattern.subn(lambda m: m.group(1) + new, text, count=1)
+	pattern = re.compile(r"""(?m)^(version:\s*)(["']?)""" + re.escape(old) + r"\2([ \t]*)$")
+	updated, count = pattern.subn(lambda m: m.group(1) + m.group(2) + new + m.group(2) + m.group(3), text, count=1)
 	if count != 1:
 		raise BumpError(f"{label}: could not find version: {old}")
 	return updated
@@ -100,8 +100,8 @@ def write_atomic(path, text):
 	data = text.encode("utf-8")
 	fd, tmp_path = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
 	try:
-		os.fchmod(fd, path.stat().st_mode & 0o777)
 		with os.fdopen(fd, "wb") as handle:
+			os.fchmod(handle.fileno(), path.stat().st_mode & 0o777)
 			handle.write(data)
 			handle.flush()
 			os.fsync(handle.fileno())

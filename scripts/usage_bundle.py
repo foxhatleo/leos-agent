@@ -152,8 +152,13 @@ def headline(report):
             out.append("- %s: %s" % (name, data.get("status")))
             continue
         costs = data.get("reference_cost", {})
-        out.append("- %s: %d session(s), %d main + %d subagent request(s); reference $%.2f-$%.2f; %d unpriced token(s)"
-                   % (name, data.get("sessions", 0), data["main"]["requests"], data["subagent"]["requests"],
+        sessions = data.get("sessions")
+        if sessions is None:
+            session_label = "ccusage" if data.get("source") == "ccusage" else "sessions unknown"
+        else:
+            session_label = "%d session(s)" % sessions
+        out.append("- %s: %s, %d main + %d subagent request(s); reference $%.2f-$%.2f; %d unpriced token(s)"
+                   % (name, session_label, data["main"]["requests"], data["subagent"]["requests"],
                       sum(c.get("minimum_usd", 0) for c in costs.values()),
                       sum(c.get("maximum_usd", 0) for c in costs.values()),
                       sum(c.get("unpriced_tokens", 0) for c in costs.values())))

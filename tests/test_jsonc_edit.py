@@ -33,9 +33,14 @@ class JsoncEdits(unittest.TestCase):
             self.assertIn("// b", result)
 
     def test_malformed_shapes_and_duplicate_keys_are_refused(self):
-        for text in ('{"x":1,"x":2}', '{"instructions":false}', '{"instructions":[{}]}', '[]'):
-            with self.assertRaises(ValueError):
+        for text in ('{"x":1,"x":2}', '{"outer":{"a":1,"a":2}}', '{"instructions":false}',
+                     '{"instructions":[{}]}', '[]', '{,}', '{"instructions":[,]}',
+                     '{"x":NaN}', '{"x":Infinity}', '{"x":-Infinity}'):
+            with self.subTest(text=text), self.assertRaises(ValueError):
                 edit.update_array(text, "instructions", ["a"])
+        for bad_comma in ('[,]', '{,}', '[1,,]', '{"a":,}'):
+            with self.subTest(bad_comma=bad_comma), self.assertRaises(ValueError):
+                json.loads(edit.clean(bad_comma))
 
 
 class RoundTrips(unittest.TestCase):
