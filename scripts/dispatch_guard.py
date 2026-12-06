@@ -103,7 +103,7 @@ def normalize(event, _harness=None):
 
     return Dispatch(
         tool=tool or "-",
-        agent=agent or (tool if tool in CLAUDE_DISPATCH_TOOLS else tool),
+        agent=agent or tool,
         model=_first_str(args, MODEL_KEYS) or None,
     )
 

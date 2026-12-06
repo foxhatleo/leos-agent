@@ -143,14 +143,14 @@ def new_scan():
             "_requests": collections.defaultdict(list)}
 
 
-def add_usage(out, bucket, model, values, session, write_1h=0):
+def add_usage(out, bucket, model, values, session, write_1h=0, per_request=True):
     model = model if isinstance(model, str) and model else "unknown"
     inp, read, write, output = (count(v) for v in values)
     out["buckets"][bucket].add(inp, read, write, output)
     out["model_usage"].setdefault(model, _blank())[bucket].add(inp, read, write, output)
     out["models"][model] += 1
     out["sessions"].add(session)
-    if "_requests" in out:
+    if "_requests" in out and per_request:
         w1h = min(write, count(write_1h)) if write else 0
         out["_requests"][model].append((inp, read, write - w1h, w1h, output))
 
@@ -499,7 +499,7 @@ def scan_ccusage(agent, since, which=None, run=None):
             values = tuple(count(part.get(key)) for key in
                            ("inputTokens", "cacheReadTokens", "cacheCreationTokens", "outputTokens"))
             if any(values):
-                add_usage(out, "main", part.get("modelName"), values, row.get("date"))
+                add_usage(out, "main", part.get("modelName"), values, row.get("date"), per_request=False)
     out = finish(out)
     out.update(source="ccusage", sessions=None,
                coverage="ccusage daily totals from %s UTC: whole days, so the first may start before the window; "

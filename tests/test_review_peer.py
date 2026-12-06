@@ -417,6 +417,33 @@ class TestSecurityHardening(PeerCase):
         self.assertEqual(data["status"], "done")
         self.assertEqual(data["out"], str((self.tmp / "bare-peer.json").resolve()))
 
+    def test_malformed_peer_findings_and_gaps_do_not_crash(self):
+        findings, gaps, dropped = peer.clean_findings({
+            "findings": [{"path": ["not-a-str"], "line": 1, "note": "bad"}, "str-item"],
+            "gaps": 123,
+        }, {"a.py"})
+        self.assertEqual((findings, gaps, dropped), ([], [], 2))
+        findings2, gaps2, dropped2 = peer.clean_findings({"findings": 42, "gaps": [None, "ok"]}, {"a.py"})
+        self.assertEqual((findings2, gaps2, dropped2), ([], ["ok"], 0))
+
+    def test_claude_peer_env_keeps_oauth_bedrock_vertex_and_proxy_vars(self):
+        child = peer.peer_env({
+            "PATH": "/usr/bin",
+            "CLAUDE_CODE_OAUTH_TOKEN": "tok",
+            "CLAUDE_CODE_USE_BEDROCK": "1",
+            "AWS_REGION": "us-west-2",
+            "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/creds.json",
+            "XDG_CONFIG_HOME": "/tmp/xdg",
+            "ALL_PROXY": "socks5://127.0.0.1:1080",
+            "OPENAI_API_KEY": "sk-openai",
+            "GH_TOKEN": "ghp_secret",
+        }, "claude")
+        for kept in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "AWS_REGION",
+                     "GOOGLE_APPLICATION_CREDENTIALS", "XDG_CONFIG_HOME", "ALL_PROXY"):
+            self.assertIn(kept, child)
+        self.assertNotIn("OPENAI_API_KEY", child)
+        self.assertNotIn("GH_TOKEN", child)
+
 
 if __name__ == "__main__":
     unittest.main()

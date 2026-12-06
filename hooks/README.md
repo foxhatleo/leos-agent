@@ -42,22 +42,20 @@ ordinary dispatch makes a network or model call; price refresh runs separately
 in a bounded background process. Codex hook changes require the user's native
 `/hooks` trust review; installation does not silently approve them.
 
-Hermes uses Python callbacks in `__init__.py`; OpenCode and Pi use native
-JavaScript plugin/extension APIs.
+Hermes uses Python callback `on_session_start` in `__init__.py` and Pi uses its
+JavaScript extension in `pi-extension.js` to deliver the session-start policy and
+portable skills cleanly; neither harness installs a runtime dispatch guard or
+writes dispatch-log rows (`doctor.py` statically checks Hermes's
+`delegation.model` vs main model in `config.yaml`). OpenCode uses its native
+JavaScript plugin API in `index.js`, sharing `routing_engine.py`,
+`dispatch_guard.py`, `dispatch_log.py`, and `pricing.py`:
 
-- Hermes intercepts `delegate_task` in `pre_tool_call` (catching errors within
-  10 s) when `action` is empty or `spawn`. Every delegate runs on
-  `delegation.model` (or the parent when unset); when priced over the parent,
-  the block advises running locally or having the user lower or unset
-  `delegation.model`.
 - OpenCode 2 runs whatever `input` its `execute.before` event holds, so an
   over-ceiling `subagent` model is moved onto the parent's model. OpenCode 1
   executes `args` in place on `task`: if an explicit profile exceeds the
   parent ceiling, the guard switches to an in-ceiling `leo-*` profile if one
   matches and otherwise blocks the task (an over-ceiling `leo-lens` is always
   refused so review-pr never drops read-only enforcement).
-- Pi's `subagent` tool takes `{agent, task}` or `{task}` with no per-spawn model
-  field, so Pi dispatches are logged without a price check.
 
 References:
 

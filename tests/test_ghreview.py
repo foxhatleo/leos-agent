@@ -1566,6 +1566,11 @@ class TestStreamAFixes(GitHubCase):
                 self.assertTrue(ghreview.new_origins(patch))
                 self.assertFalse(ghreview.exempt({"filename": "package-lock.json", "status": "modified", "patch": patch}))
 
+    def test_yarn_berry_same_package_version_bump_stays_exempt(self):
+        patch = '@@ -1 +1 @@\n-  resolution: "lodash@npm:4.17.20"\n+  resolution: "lodash@npm:4.17.21"\n'
+        self.assertEqual(ghreview.new_origins(patch), [])
+        self.assertTrue(ghreview.exempt({"filename": "yarn.lock", "status": "modified", "patch": patch}))
+
     def test_repo_re_rejects_dot_and_dotdot_segments(self):
         for bad in ("./repo", "../repo", "owner/.", "owner/.."):
             with self.subTest(bad=bad):

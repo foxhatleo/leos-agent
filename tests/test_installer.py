@@ -1576,14 +1576,17 @@ class TestClaudeLegacyCleanup(InstallerCase):
         self.assertTrue(self.receipt().is_file())
 
     def test_edited_statusline_or_edited_or_external_shim_is_preserved(self):
-        # User modified settings.json -> keep statusLine, leave launcher alone; uninstall drops meta.
+        # User modified settings.json -> keep statusLine, leave launcher alone on install;
+        # on --uninstall, remove our unchanged launcher instead of orphaning it.
         self.seed_legacy_statusline(settings_text=f'{{"statusLine": {self.MINE}}}\n')
         res = self.by_name(self.run_harness("claude"))
         self.assertEqual(res.status, "preserved")
         self.assertTrue(self.shim().is_file())
         self.assertTrue(self.receipt().is_file())
-        res_uninstall = self.by_name(self.run_harness("claude", uninstall=True))
-        self.assertEqual(res_uninstall.status, "preserved")
+        uninstall_res = self.run_harness("claude", uninstall=True)
+        self.assertEqual(self.by_name(uninstall_res).status, "preserved")
+        self.assertEqual(self.by_name(uninstall_res, "statusline").status, "removed")
+        self.assertFalse(self.shim().exists())
         self.assertFalse(self.receipt().exists())
 
         # Edited launcher -> launcher preserved while unedited statusLine is migrated.

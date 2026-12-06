@@ -1489,6 +1489,21 @@ class TestStreamAWatcherFixes(HostCase):
             self.assertEqual(json.loads(buf.getvalue())["heads"], {"2": H1})
         self.assertIsNone(self.w.canonical_repo("../r", str(self.repo_dir)))
 
+    def test_fork_clone_falls_back_to_gh_repo_view_when_origin_is_not_in_state(self):
+        git_dir = Path(self.tmp.name) / "fork_repo"
+        git_dir.mkdir()
+        self.w.record("upstream/r", 3, H1)
+        with mock.patch.object(self.w.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, "https://github.com/fork/r.git\n", "")), \
+             mock.patch.object(self.w, "gh", return_value=json.dumps({"nameWithOwner": "upstream/r"})):
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                self.w.main(["state", "-C", str(git_dir)])
+            self.assertEqual(json.loads(buf.getvalue())["heads"], {"3": H1})
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.w.main(["forget", "-C", str(git_dir), "3"])
+            self.assertEqual(json.loads(out.getvalue())["heads"], {})
+
 
 if __name__ == "__main__":
     unittest.main()

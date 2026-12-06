@@ -246,7 +246,15 @@ def resolve_repo(args):
 	if args.mode in ("state", "release", "unblock", "forget"):
 		local = local_repo(args.directory)
 		if local:
-			return local
+			data = state_mod.load(state_mod.state_file(STATE_NAME))
+			if local in data:
+				return local
+			try:
+				return json.loads(gh(["repo", "view", "--json", "nameWithOwner"], args.directory))["nameWithOwner"]
+			except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+				if args.mode == "state":
+					return local
+				raise
 		return json.loads(gh(["repo", "view", "--json", "nameWithOwner"], args.directory))["nameWithOwner"]
 	repo, _ = identity(args.directory)
 	return repo

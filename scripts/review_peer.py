@@ -70,7 +70,9 @@ UNSAFE_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\xad\u200b-\u200f\u2028\u202
 COMMON_ENV_KEYS = frozenset({
     "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "TERM", "LANG", "USER", "LOGNAME",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
-    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
 })
 
 
@@ -102,7 +104,10 @@ def peer_env(env, target):
             clean[key] = value
         elif target == "codex" and (key in ("CODEX_HOME", "CODEX_API_KEY") or key.startswith("OPENAI_")):
             clean[key] = value
-        elif target == "claude" and (key == "CLAUDE_CONFIG_DIR" or key.startswith("ANTHROPIC_")):
+        elif target == "claude" and (
+            key == "CLAUDE_CONFIG_DIR" or key == "CLOUD_ML_REGION"
+            or key.startswith(("ANTHROPIC_", "CLAUDE_CODE_", "AWS_", "GOOGLE_"))
+        ):
             clean[key] = value
     return clean
 
@@ -403,14 +408,17 @@ def parse_claude(code, out, err):
 def clean_findings(reply, sent):
     """Findings in the lens shape, limited to paths that were actually sent."""
     findings, dropped = [], 0
-    for item in (reply.get("findings") or [])[:MAX_FINDINGS * 2]:
+    raw_findings = reply.get("findings")
+    if not isinstance(raw_findings, list):
+        raw_findings = []
+    for item in raw_findings[:MAX_FINDINGS * 2]:
         if not isinstance(item, dict):
             dropped += 1
             continue
         path, line, raw_note = item.get("path"), item.get("line"), item.get("note")
         note = strip_unsafe(raw_note).strip() if isinstance(raw_note, str) else ""
-        if (path not in sent or not isinstance(line, int) or isinstance(line, bool) or line < 1
-                or not note):
+        if (not isinstance(path, str) or path not in sent
+                or not isinstance(line, int) or isinstance(line, bool) or line < 1 or not note):
             dropped += 1
             continue
         confidence = item.get("confidence")
@@ -425,7 +433,8 @@ def clean_findings(reply, sent):
                 entry["fix"] = fix[:2000]
         findings.append(entry)
     dropped += max(0, len(findings) - MAX_FINDINGS)
-    gaps = [cleaned for g in (reply.get("gaps") or []) if isinstance(g, str)
+    raw_gaps = reply.get("gaps")
+    gaps = [cleaned for g in (raw_gaps if isinstance(raw_gaps, list) else []) if isinstance(g, str)
             for cleaned in (strip_unsafe(g).strip()[:500],) if cleaned][:20]
     return findings[:MAX_FINDINGS], gaps, dropped
 
@@ -516,7 +525,11 @@ def cmd_run(a, env=None, which=shutil.which, probe=auth_probe):
     if reply is None:
         artifact.update(status="failed", reason="the peer did not reply with the requested JSON object")
         return write_artifact(out_path, artifact)
-    findings, gaps, dropped = clean_findings(reply, set(sent))
+    try:
+        findings, gaps, dropped = clean_findings(reply, set(sent))
+    except (TypeError, ValueError, KeyError) as exc:
+        artifact.update(status="failed", reason="malformed peer reply payload: %s" % exc)
+        return write_artifact(out_path, artifact)
     artifact.update(status="done", reason=None, findings=findings, gaps=gaps, dropped=dropped,
                     findings_count=len(findings))
     return write_artifact(out_path, artifact)
@@ -595,7 +608,7 @@ def main(argv=None):
     except subprocess.CalledProcessError as e:
         print(f"gh failed: {e.stderr.strip() if e.stderr else e}", file=sys.stderr)
         sys.exit(1)
-    except (KeyError, ValueError, OSError) as e:
+    except (KeyError, TypeError, ValueError, OSError) as e:
         print(f"input error: {e}", file=sys.stderr)
         sys.exit(2)
 

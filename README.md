@@ -117,9 +117,9 @@ operation.
 | Codex | Separate native SessionStart hook | Tier-enforcing explicit spawn selection; model-free native profiles | Guard decision row in local dispatch log | Hooks need native `/hooks` trust (also after upgrading hook definitions). A renamed multi-agent tool namespace is not matched. Other/customized profiles can override spawn settings. |
 | Cursor | Native always-apply rule | Advisory prose + portable skills only (no hooks or installed agent copies) | None | Best-effort only: no model ceiling guard and no tool-based worker no-delegation enforcement. |
 | OpenCode 1 (1.4+) | One registered rendered instruction | Native agent selection checked against parent ceiling | Guard decision row in local dispatch log | Task has no model field; an over-ceiling profile swaps to an in-ceiling `leo-*` profile or blocks the task. Source/config paths must remain valid. |
-| OpenCode 2 | Plugin context hook, rendered once per session | `subagent` model argument clamped to parent when over ceiling; native agents listed through plugin context | Guard decision row in local dispatch log | `instructions` entries are not loaded. Source/config paths must remain valid. |
-| Hermes | Frozen system-prompt section | Global native delegation-model ceiling when parent/model are observable | Guard decision row in local dispatch log | Native delegation has one global model (`delegation.model`), not separate per-task tiers. `doctor.py` also flags an overpriced `delegation.model` in `config.yaml`. |
-| Pi | Extension caches rendered body per session | Advisory policy; dispatches logged without a price check | Guard decision row in local dispatch log | No native per-spawn model guarantee for third-party subagent tools. |
+| OpenCode 2 | Plugin context hook, rendered once per plugin process | `subagent` model argument clamped to parent when over ceiling; native agents listed through plugin context | Guard decision row in local dispatch log | `instructions` entries are not loaded. Source/config paths must remain valid. |
+| Hermes | Frozen system-prompt section | Advisory policy + portable skills only; `doctor.py` statically checks `config.yaml` `delegation.model` vs main model | None | No runtime dispatch guard or dispatch-log rows. Native delegation has one global model (`delegation.model`), not per-task tiers. |
+| Pi | Extension caches rendered body per session | Advisory policy + portable skills only | None | No runtime dispatch guard or dispatch-log rows. No native per-spawn model guarantee for third-party subagent tools. |
 
 `dispatch_log.py` records guard decisions only (enums, booleans, model tokens,
 and counts; never brief or result text). `dispatch_log.py report` summarizes
@@ -139,12 +139,13 @@ as your own plugin source or a local checkout.
 
 Install **only the harness you intend to configure**. Native plugin discovery
 and the integration installer are separate steps. The installer writes files
-only for Codex, Cursor and OpenCode; on Claude Code, Hermes and Pi it only
-removes a `<leos-agent>` block an older release left in the harness's global
-instruction file, so on a fresh machine it has nothing to do there. Where it
-writes files, run it again after upgrades or model-mapping changes. It needs
-the harness's config directory to exist already (run the harness once), and
-never creates one.
+only for Codex and OpenCode; for Cursor it only retires obsolete unchanged
+copies; on Claude Code, Hermes and Pi it removes a `<leos-agent>` block an
+older release left in the harness's global instruction file (and for Claude,
+legacy `statusLine` and handback artifacts), so on a fresh machine it has
+nothing to do there. Where it writes files, run it again after upgrades or
+model-mapping changes. It needs the harness's config directory to exist already
+(run the harness once), and never creates one.
 
 ### Claude Code
 
@@ -257,8 +258,8 @@ user-only skill flag, so it lists the user-invoked skills to the model too.
 Hermes supports the policy for deciding whether to delegate, but not per-task
 model tiers. The installer preserves its native
 delegation-model setting; saved cheap/standard/premium mappings are not applied.
-The guard can still check known child/parent prices when both models are
-observable.
+`/doctor` checks `$HERMES_HOME/config.yaml` statically when `delegation.model`
+exceeds the main model's reference price; Hermes runs no runtime dispatch hook.
 
 ### Pi
 

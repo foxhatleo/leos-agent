@@ -281,8 +281,11 @@ def origins(line):
             found.add("ssh://%s" % scp.lower())
         elif local:
             proto = local.lower()
-            if proto == "npm" and target and "@" in target[1:]:
-                target = target.rsplit("@", 1)[0]
+            if proto == "npm" and target:
+                if target[0].isdigit() or target[0] in "^~<>=*":
+                    target = ""
+                elif "@" in target[1:]:
+                    target = target.rsplit("@", 1)[0]
             found.add(proto + ":" + target.lower() if target else proto + ":")
     return found
 

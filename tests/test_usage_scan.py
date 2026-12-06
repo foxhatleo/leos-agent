@@ -294,8 +294,10 @@ class TestReport(ScanCase):
                  "totals": {"inputTokens": 120}}
         with self.fake_ccusage(json.dumps(daily)), \
                 mock.patch.dict(self.scan.SOURCES, {"hermes": str(self.root / "hermes-home")}):
+            raw_scan = self.scan.scan_ccusage("hermes", self.since)
             report = self.scan.collect(self.since, "hermes")
             text = self.scan.render(report)
+        self.assertEqual(raw_scan["_requests"], {})
         hermes = report["harnesses"]["hermes"]
         self.assertEqual((hermes["status"], hermes["source"]), ("ok", "ccusage"))
         self.assertEqual(hermes["model_usage"]["claude-sonnet-4-5"]["main"]["cache_read"], 900)

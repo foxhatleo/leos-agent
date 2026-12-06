@@ -9,8 +9,8 @@ none proves that a future child request will succeed under organization rules.
 | Codex | Native model picker and active config. Installer writes model-free user agent TOMLs. The guard requires the selected tier model and configured effort at spawn, with a parent-price ceiling. Other/customized profiles may override spawn settings. Native hook trust remains required. |
 | Cursor | Native `rules/preferences.md` rule and portable skills from the plugin (best-effort; no runtime hooks or installed agent copies). Model choice is advisory prose only. |
 | OpenCode | Native model list/provider config; installer writes native agents and one instruction entry. On OpenCode 1, task selects a subagent_type; the adapter checks known ceilings before launching. OpenCode 2's subagent tool takes a model, which the guard sets to the parent's when the child would run over it. |
-| Hermes | Active profile's delegation.model is global to child work. Separate per-task cheap/standard/premium selection is unavailable. `doctor.py` checks `config.yaml` statically when delegation.model exceeds the main model's reference price. |
-| Pi | Native model listing plus the installed subagent extension's documented schema. Core extension hooks alone do not establish a per-spawn model field. Report unsupported routing honestly. |
+| Hermes | Active profile's delegation.model is global to child work. Separate per-task cheap/standard/premium selection is unavailable. `doctor.py` checks `config.yaml` statically when delegation.model exceeds the main model's reference price (no runtime hook). |
+| Pi | Native model listing plus the installed subagent extension's documented schema. Advisory policy + skills only; no runtime dispatch guard. Report unsupported routing honestly. |
 
 Claude defaults: cheap Haiku, standard Sonnet, premium Opus. Codex defaults:
 cheap GPT-6 Luna, standard GPT-6.1 Sol, premium GPT-6 Astra. Reasoning effort

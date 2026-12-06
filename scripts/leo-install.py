@@ -1058,7 +1058,11 @@ def manage_statusline(root, cfg, args, receipt):
 	present = "statusLine" in spans
 	value = spans["statusLine"][2] if present else None
 	if present and value != record["value"]:
-		receipt.meta = None if args.uninstall else {"statusline": record}
+		if args.uninstall:
+			extra = [manage_shim(record["shim"], record, args)] if record.get("shim") else []
+			receipt.meta = None
+			return [Result(label, "preserved", "statusLine changed since leos-agent set it")] + extra
+		receipt.meta = {"statusline": record}
 		return [Result(label, "preserved", "statusLine changed since leos-agent set it")]
 	extra = []
 	if record.get("shim"):
@@ -1262,10 +1266,10 @@ def _run_targets(harness, root, args):
 		try:
 			outcome = target()
 			results.extend(outcome if isinstance(outcome, list) else [outcome])
-		except (BlockError, ValueError) as exc:
-			results.append(Result(label, "error", str(exc)))
 		except UnicodeDecodeError:
 			results.append(Result(label, "error", "not valid UTF-8 text; refusing to rewrite it"))
+		except (BlockError, ValueError) as exc:
+			results.append(Result(label, "error", str(exc)))
 		except OSError as exc:
 			results.append(Result(label, "error", exc.strerror or str(exc)))
 
