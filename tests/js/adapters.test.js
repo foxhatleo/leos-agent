@@ -123,7 +123,12 @@ test('bridge handles spaces, unref background spawns, and terminates a hung scri
     assert.ok(Date.now() - start < 3000);
     writeFileSync(join(location, 'scripts/echo.py'), 'print("ok")\n');
     assert.equal((await runPython(location, 'pi', 'echo.py')).stdout.trim(), 'ok');
-    const bg = await runPython(location, 'pi', 'echo.py', [], {}, 5000, { unref: true });
-    assert.equal(bg.code, 0);
+    const keepAlive = setInterval(() => {}, 50);
+    try {
+      const bg = await runPython(location, 'pi', 'echo.py', [], {}, 5000, { unref: true });
+      assert.equal(bg.code, 0);
+    } finally {
+      clearInterval(keepAlive);
+    }
   } finally { rmSync(location, { recursive: true, force: true }); }
 });
