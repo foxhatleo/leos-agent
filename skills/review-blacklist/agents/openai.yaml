@@ -1,0 +1,5 @@
+interface:
+  display_name: "Review Blacklist"
+  short_description: "Manage watch-review author blacklist"
+policy:
+  allow_implicit_invocation: false

@@ -6,23 +6,21 @@ Each numbered comment in main() states one invariant and why it holds. By topic
 
   1, 3     manifests, marketplaces and README carry one version and name
            [version agreement]
-  2        each harness's manifest selects its own hook file and metadata
-  4, 4a    the policy is a valid Cursor rule and keeps its load-bearing tokens
+  2        each harness's manifest declares only supported v13 components
+  4        no retired v12 orchestration directories remain at the plugin root
   5        skills carry name, description, and only portable keys under
            skills/ [skill frontmatter]
-  5a-*     installer payloads: Codex twins, provenance, legacy hashes, OpenCode
-           root recovery, agent profiles, the routing region, the install rename
+  5a-*     installer payloads: provenance, OpenCode root recovery,
+           agents-claude/ profiles [installer payloads]
   5b       every skill is user-invoked or deliberately model-invocable, and
            only a model-invocable one carries a short "Use when" trigger
            [invocation split]
   5c       bodies reach plugin files only through <plugin-root>, and every
            referenced path exists [plugin-root references]
-  6, 6a    manifest paths exist and hook files parse [manifest paths]
-  6b, 6c   hooks are wired, reach shipped scripts, and import cleanly
-  6d       the session-start emitter is byte-identical across runs [determinism]
-  7        injection is idempotent and uninstall round-trips
-           [installer idempotency]
-  8        malformed markers refuse rather than swallow content [marker safety]
+  6        manifest paths exist and shipped scripts import cleanly
+           [manifest paths]
+  7        OpenCode install/uninstall round-trips and --cleanup-v12 clears
+           frozen v12 copies [installer idempotency]
   9        no identifying strings: denied tokens (by hash), real home paths and
            the maintainer's name in shipped prompt text [identifying strings]
   11       every script parses with the Python 3.9 grammar [python floor]
@@ -45,6 +43,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -61,16 +60,6 @@ def check(condition, message):
 		failures.append(message)
 
 
-def raises_block_error(installer, text):
-	try:
-		installer.inject(text, "<leos-agent version=\"0\">\nx\n</leos-agent>\n")
-	except installer.BlockError:
-		return True
-	except Exception as exc:  # a different failure is still a failed check, not a crash
-		failures.append(f"expected BlockError but got {type(exc).__name__}: {exc}")
-	return False
-
-
 def load_installer():
 	spec = importlib.util.spec_from_file_location("leo_install", ROOT / "scripts" / "leo-install.py")
 	module = importlib.util.module_from_spec(spec)
@@ -78,16 +67,8 @@ def load_installer():
 	return module
 
 
-# Frontmatter keys a portable skill under skills/ may carry: exactly what the
-# skills there use today. A new key is a decision about all six harnesses, so it
-# is added here on purpose rather than picked up. Claude-only extras such as
-# allowed-tools and model belong under skills-claude/, which only Claude loads.
 PORTABLE_SKILL_KEYS = frozenset({"name", "description", "disable-model-invocation", "argument-hint"})
-
-# Bodies that reach a harness as text: skills and their references, commands,
-# and agent profiles, whose bodies the installer copies to Codex, Cursor and
-# OpenCode verbatim.
-BODY_DIRS = ("agents", "skills", "skills-claude", "commands", "commands-claude")
+BODY_DIRS = ("agents-claude", "skills", "skills-claude")
 
 
 def frontmatter_keys(text):
@@ -108,8 +89,6 @@ def slash_skill_names(frontmatter, skills):
 	return sorted(name for name in names if match and re.search(r"(?<![\w/])/" + re.escape(name) + r"\b", match.group(1)))
 
 
-# A model-invocable skill's description sits in every session's skill listing
-# and is the only thing the model reads when deciding to load it.
 TRIGGER_RE = re.compile(r"\b[Uu]se (?:it |this )?when\b")
 MODEL_INVOCABLE_DESCRIPTION_CAP = 300
 
@@ -152,17 +131,7 @@ def skill_trigger_problems(description, model_invocable):
 
 
 def plugin_root_violations(text):
-	"""Ways a skill, command, or agent body reaches a plugin file non-portably.
-
-	Claude Code substitutes ${CLAUDE_PLUGIN_ROOT} when it loads such a body, but
-	Codex, Cursor, OpenCode, Hermes and Pi read it verbatim, so a path built on
-	it runs `python3 /scripts/...` there. Even Claude Code leaves the variable
-	out of the environment of commands the model runs, so the unbraced form is
-	not expanded anywhere. Every script path therefore goes through <plugin-root>,
-	which each skill resolves first and the OpenCode installer bakes into its
-	copies. Naming CLAUDE_PLUGIN_ROOT as a place to look is fine; building a path
-	from it, or from anything but the placeholder, is the bug.
-	"""
+	"""Ways a skill or agent body reaches a plugin file non-portably."""
 	problems = []
 	if re.search(r"CLAUDE_PLUGIN_ROOT\}?/", text):
 		problems.append("builds a path from CLAUDE_PLUGIN_ROOT; write <plugin-root>/... and resolve it first")
@@ -173,10 +142,7 @@ def plugin_root_violations(text):
 
 
 # 9. Identifying strings. Digests of "leos-agent-deny-v1:" + a lowercased token
-# (an organization, a repo, a ticket key, a PR number, a home directory name, an
-# SSH alias) that must not appear in any text file of the repo. Only hashes are
-# kept here so the gate does not itself carry what it forbids. Add an entry with
-# `python3 scripts/check.py --deny-hash WORD`.
+# that must not appear in any text file of the repo.
 DENY_PREFIX = "leos-agent-deny-v1:"
 DENY_SHA256 = frozenset({
 	"0dcdf1d7af920e171ba3dc3b0418934759bfb6cb518e0f51e4cfb6e5dec46eb3",
@@ -191,9 +157,8 @@ DENY_SHA256 = frozenset({
 	"fcb6effa98ec7dc294b90c9e69b84026c6fc1f34de8178a49ca53e422cdfc649",
 })
 TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
-# Shipped prompt text: what reaches a model or a user's machine as instructions.
-PROMPT_DIRS = ("skills", "skills-claude", "agents", "rules", "payload/codex-agents")
-PROMPT_DOCS = ("README.md", "AGENTS.md", "hooks/README.md")
+PROMPT_DIRS = ("skills", "skills-claude", "agents-claude")
+PROMPT_DOCS = ("README.md", "AGENTS.md")
 HOME_PATH_RE = re.compile(r"/Users/(?!<|you\b|me\b)[A-Za-z0-9._-]+/")
 OWNER_NAME_RE = re.compile(r"\bLeo(?:'s)?\b")
 
@@ -203,8 +168,6 @@ def deny_digest(word):
 
 
 def token_words(token):
-	"""The token and every hyphen-joined run of its parts, so a denied word
-	inside a longer slug (fix/abc-123-foo) still matches."""
 	parts = [p for p in re.split(r"[-_]", token) if p]
 	words = {token}
 	for i in range(len(parts)):
@@ -214,8 +177,6 @@ def token_words(token):
 
 
 def repo_text_files(root):
-	"""Relative paths of the repo's files: tracked plus untracked-not-ignored in a
-	git checkout, otherwise everything outside .git and node_modules."""
 	root = Path(root)
 	paths = None
 	if (root / ".git").exists():
@@ -229,14 +190,14 @@ def repo_text_files(root):
 			str(f.relative_to(root)) for f in root.rglob("*")
 			if f.is_file() and not {".git", "node_modules"} & set(f.relative_to(root).parts)
 		)
-	skipped = []
+	out = []
 	for rel in paths:
 		parts = Path(rel).parts
-		if "results" in parts and parts[0] == "evals":
+		if parts and parts[0] == "legacy":
 			continue
 		if (root / rel).is_file():
-			skipped.append(rel)
-	return skipped
+			out.append(rel)
+	return out
 
 
 def identifying_string_problems(root, deny=None):
@@ -267,9 +228,7 @@ def identifying_string_problems(root, deny=None):
 	return problems
 
 
-# 11. Python floor. CI runs 3.9 and 3.14, but a newer-only construct in a
-# script that CI never imports would still pass there and fail on stock macOS
-# Python 3.9. Parse every script with the 3.9 grammar.
+# 11. Python floor. Parse every script with the 3.9 grammar.
 PYTHON_FLOOR = (3, 9)
 
 
@@ -283,31 +242,20 @@ def python_floor_problems(root):
 	return problems
 
 
-# 12. Documented commands. A skill line is what the model runs, so a flag the
-# script does not take fails at the worst moment. Each documented line is
-# parsed against the script's own build_parser().
+# 12. Documented commands. Every documented `<plugin-root>/scripts/X.py` command parses against X.build_parser().
 COMMAND_DIRS = ("skills", "skills-claude")
 COMMAND_RE = re.compile(r'python3 "<plugin-root>/scripts/([\w-]+)\.py"')
 FENCE_RE = re.compile(r"\s*(`{3,}|~{3,})")
 HEX40 = "a" * 40
-# Placeholders the docs use, and a value of the right shape for each.
 PLACEHOLDERS = {
 	"N": "1", "P": "1", "ID": "1", "SHA": HEX40, "FULL_SHA": HEX40, "PREV": HEX40, "HEAD": HEX40,
 	"TOKEN": "c" * 32, "OWNER/REPO": "o/r", "FILE": "/tmp/x", "FP": "none", "EVENT": "COMMENT", "CMD": "x",
 }
-# Angle-bracket placeholders whose value is checked against choices.
 ANGLE_PLACEHOLDERS = {"<harness>": "claude"}
-# (file, script) pairs whose documented line is deliberately not a whole
-# command. Empty: every documented line parses. An entry needs a reason.
 PARTIAL_COMMANDS = frozenset()
 
 
 def documented_commands(text):
-	"""(line number, script, argument text) for each documented script command.
-
-	In a fenced block or on a bare line the command runs to the end of the line,
-	with backslash continuations joined. In inline code it runs to the closing
-	backtick, which may sit on a later line of the same paragraph."""
 	lines = text.splitlines()
 	found = []
 	fence = None
@@ -338,8 +286,6 @@ def documented_commands(text):
 
 
 def command_argv(rest):
-	"""The argv a documented argument text stands for: optional [groups] dropped,
-	placeholders filled, the shell comment, pipe or redirect cut off."""
 	previous = None
 	while previous != rest:
 		previous, rest = rest, re.sub(r"\[[^\[\]]*\]", " ", rest)
@@ -368,12 +314,11 @@ def load_script(path):
 
 
 def documented_command_problems(root):
-	"""file:line problems for documented script commands that do not parse."""
 	root = Path(root)
 	scripts = str(root / "scripts")
 	added = scripts not in sys.path
 	if added:
-		sys.path.insert(0, scripts)  # scripts import their siblings
+		sys.path.insert(0, scripts)
 	try:
 		return _documented_command_problems(root)
 	finally:
@@ -390,7 +335,7 @@ def _documented_command_problems(root):
 			for number, script, rest in documented_commands(doc.read_text(encoding="utf-8")):
 				path = root / "scripts" / f"{script}.py"
 				if (rel, script) in PARTIAL_COMMANDS or not path.is_file():
-					continue  # a missing script is 5c's failure
+					continue
 				if script not in parsers:
 					try:
 						parsers[script] = load_script(path).build_parser
@@ -413,8 +358,7 @@ def _documented_command_problems(root):
 
 
 # 13. Em dashes. Prompt text, docs and what scripts print read as a person
-# wrote them, and these two dashes are the tell. A script constant that names
-# the dash only to refuse or parse it is listed here by its variable name.
+# wrote them, and these two dashes are the tell.
 DASHES = ("\u2014", "\u2015")
 DASH_DETECTORS = {
 	"scripts/check.py": {"DASHES"},
@@ -441,7 +385,7 @@ def em_dash_problems(root):
 		try:
 			tree = ast.parse(path.read_text(encoding="utf-8"))
 		except SyntaxError:
-			continue  # 11 reports it
+			continue
 		skip = set()
 		for node in ast.walk(tree):
 			if isinstance(node, ast.Assign) and any(
@@ -460,7 +404,12 @@ def main():
 	check(re.fullmatch(r"\d+\.\d+\.\d+", canonical) is not None, f"package.json version {canonical!r} is not strict semver")
 
 	# 1. Every manifest agrees on version and name.
-	for rel in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json", ".cursor-plugin/plugin.json"):
+	for rel in (
+		".antigravity-plugin/plugin.json",
+		".claude-plugin/plugin.json",
+		".codex-plugin/plugin.json",
+		".cursor-plugin/plugin.json",
+	):
 		data = json.loads((ROOT / rel).read_text(encoding="utf-8"))
 		check(data.get("version") == canonical, f"{rel}: version {data.get('version')!r} != {canonical!r}")
 		check(data.get("name") == NAME, f"{rel}: name {data.get('name')!r} != {NAME!r}")
@@ -470,27 +419,32 @@ def main():
 	check(yaml_version is not None and yaml_version.group(1) == canonical, f"plugin.yaml: version != {canonical!r}")
 	yaml_name = re.search(r"^name:\s*['\"]?([^'\"\s]+)", yaml_text, re.MULTILINE)
 	check(yaml_name is not None and yaml_name.group(1) == NAME, f"plugin.yaml: name != {NAME!r}")
+	check(re.search(r"(?m)^provides_hooks:\s*\[\s*\]\s*$", yaml_text) is not None,
+		"plugin.yaml: must declare provides_hooks: []")
 
-	# 2. Claude auto-loads its default hook file. Codex supports a manifest
-	# override and uses its own event list and explicit harness environment.
+	# 2. Manifest shape and retired orchestration directories.
+	for retired in ("agents", "rules", "hooks", "commands", "pi-extension.js", "evals", "evals-write"):
+		check(not (ROOT / retired).exists(), f"{retired}: retired v12 surface must stay removed")
+
 	claude_manifest = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-	declared = claude_manifest.get("hooks")
-	declared = declared if isinstance(declared, list) else [declared] if declared else []
+	declared_hooks = claude_manifest.get("hooks")
+	check(not declared_hooks, ".claude-plugin/plugin.json: must not declare hooks")
+	expected_agents = ["./agents-claude/leo-lens.md", "./agents-claude/leo-reviewer.md"]
+	declared_agents = claude_manifest.get("agents")
 	check(
-		not any(str(p).endswith("hooks/hooks.json") for p in declared),
-		".claude-plugin/plugin.json: must not declare hooks/hooks.json (auto-loaded; declaring it fails the plugin)",
+		isinstance(declared_agents, list) and sorted(declared_agents) == expected_agents,
+		f".claude-plugin/plugin.json: agents must be {expected_agents!r}",
 	)
+
 	codex = json.loads((ROOT / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))
-	check(codex.get("hooks") == "./hooks/hooks-codex.json", ".codex-plugin/plugin.json: must select the Codex-native hook manifest")
+	check(not codex.get("hooks"), ".codex-plugin/plugin.json: must not declare hooks")
 	check(codex.get("description"), ".codex-plugin/plugin.json: description is required")
 	check(codex.get("author", {}).get("name"), ".codex-plugin/plugin.json: author.name is required")
 	interface = codex.get("interface", {})
 	for field in ("displayName", "shortDescription", "longDescription", "developerName", "category"):
 		check(interface.get(field), f".codex-plugin/plugin.json: interface.{field} is required")
 
-	# 3. Marketplaces parse, name this plugin, and carry no stale version. Claude's
-	# entry must carry one; the Codex marketplace carries none today, and one added
-	# there would have to match too (and be taught to bump.py).
+	# 3. Marketplaces parse, name this plugin, and carry no stale version.
 	for rel in (".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"):
 		data = json.loads((ROOT / rel).read_text(encoding="utf-8"))
 		plugins = data.get("plugins", [])
@@ -501,54 +455,32 @@ def main():
 			if rel.startswith(".claude-plugin") or "version" in entry:
 				check(entry.get("version") == canonical, f"{rel}: plugin version {entry.get('version')!r} != {canonical!r}")
 
-	# Every version string the README hardcodes must be the current one: the
-	# uninstall commands point at versioned cache paths.
 	readme = (ROOT / "README.md").read_text(encoding="utf-8")
 	stale = {v for v in re.findall(r"\b\d+\.\d+\.\d+\b", readme) if v != canonical}
 	check(not stale, f"README.md mentions non-current version(s): {sorted(stale)}")
 
-	# 4. The payload is a valid Cursor rule with a real body.
-	prefs = (ROOT / "rules" / "preferences.md").read_text(encoding="utf-8")
-	check(prefs.startswith("---\n"), "rules/preferences.md: missing YAML frontmatter")
-	frontmatter = prefs.split("---", 2)[1] if prefs.count("---") >= 2 else ""
-	check("alwaysApply: true" in frontmatter, "rules/preferences.md: frontmatter needs alwaysApply: true")
-	check("description:" in frontmatter, "rules/preferences.md: frontmatter needs a description")
-	body = installer.payload_body(ROOT)
-	check(len(body) > 200, "rules/preferences.md: body is suspiciously short")
-	check("<leos-agent" not in body and "</leos-agent>" not in body, "rules/preferences.md: body must not contain a marker")
-
-	# 5. Skills and commands exist and carry the portable frontmatter subset.
+	# 5. Skills exist and carry the portable frontmatter subset.
 	skills = sorted((ROOT / "skills").glob("*/SKILL.md"))
 	check(len(skills) >= 1, "skills/: no SKILL.md found; the plugin must ship at least one skill")
-	# skills-claude/ ships through .claude-plugin/plugin.json on the same terms, so
-	# it is validated on the same terms -- an unguarded tree is where conventions rot.
 	for skill in skills + sorted((ROOT / "skills-claude").glob("*/SKILL.md")):
 		text = skill.read_text(encoding="utf-8")
 		check(text.startswith("---\n"), f"{skill.relative_to(ROOT)}: missing frontmatter")
 		fm = text.split("---", 2)[1] if text.count("---") >= 2 else ""
 		check(re.search(r"^name:", fm, re.MULTILINE) is not None, f"{skill.relative_to(ROOT)}: needs name")
 		check(re.search(r"^description:", fm, re.MULTILINE) is not None, f"{skill.relative_to(ROOT)}: needs description")
-		# Every harness loads skills/; only Claude loads skills-claude/. A key one
-		# harness gives meaning to and another ignores is a silent difference.
 		if skill.parent.parent.name == "skills":
 			extra = non_portable_keys(text)
 			check(not extra, f"{skill.relative_to(ROOT)}: non-portable frontmatter {extra}; Claude-only keys "
-				"belong under skills-claude/, and a new portable key goes in PORTABLE_SKILL_KEYS on purpose")
-			# A description is discovery text on all six harnesses, and only some
-			# spell skill invocation `/name`. Name the skill, not the Claude command.
+				"belong under skills-claude/")
 			slashed = slash_skill_names(fm, skills)
 			check(not slashed, f"{skill.relative_to(ROOT)}: description names {slashed} as slash commands; "
 				"say 'the <name> skill' so it reads on every harness")
-	commands = sorted((ROOT / "commands").glob("*.md"))
-	check(not commands, "commands/: duplicate native skill wrappers must not be reintroduced")
 
-	# 6. Every path a manifest points at must exist, and hook files must parse in
-	# their own harness's format. A manifest referencing a missing file ships a
-	# broken plugin, so absence has to fail rather than skip.
+	# 6. Declared manifest paths exist, and shipped scripts import cleanly.
 	for rel, keys in (
-		(".claude-plugin/plugin.json", ("skills", "commands", "hooks")),
-		(".cursor-plugin/plugin.json", ("rules", "skills", "commands", "hooks")),
-		(".codex-plugin/plugin.json", ("skills", "hooks")),
+		(".claude-plugin/plugin.json", ("agents", "skills")),
+		(".cursor-plugin/plugin.json", ("skills",)),
+		(".codex-plugin/plugin.json", ("skills",)),
 	):
 		data = json.loads((ROOT / rel).read_text(encoding="utf-8"))
 		for key in keys:
@@ -556,77 +488,12 @@ def main():
 			for declared in (value if isinstance(value, list) else [value] if value else []):
 				check((ROOT / declared).exists(), f"{rel}: {key} points at {declared}, which does not exist")
 
-	# 6a. Hook files parse in their own harness's format.
-	shared_hooks = ROOT / "hooks" / "hooks.json"
-	check(shared_hooks.is_file(), "hooks/hooks.json is missing (Claude Code reads it)")
-	if shared_hooks.is_file():
-		data = json.loads(shared_hooks.read_text(encoding="utf-8"))
-		check(isinstance(data.get("hooks"), dict), "hooks/hooks.json: needs a top-level `hooks` object")
-
-	# 6b. The dispatch guard must actually be wired, and reachable once shipped.
-	# A matcher is not decoration: without one the guard spawns a python3 per
-	# Read and per Grep, which costs more than the routing it enforces. And a
-	# command pointing outside package.json's `files` runs fine from a git
-	# checkout and silently does nothing for anyone who installed from npm --
-	# the failure that put this script in scripts/ rather than hooks/.
-	shipped = tuple(entry for entry in json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["files"] if not entry.startswith("!"))
-	shared_data = json.loads(shared_hooks.read_text(encoding="utf-8"))
-	pre = (shared_data.get("hooks") or {}).get("PreToolUse") or []
-	check(bool(pre), "hooks/hooks.json: no PreToolUse entry (the dispatch guard is not wired)")
-	for entry in pre:
-		check(bool(entry.get("matcher")), "hooks/hooks.json: PreToolUse needs a matcher, or it spawns on every tool call")
-	import posixpath
-	modules = shared_data.get("modules") or []
-	check(isinstance(modules, list) and bool(modules), "hooks/hooks.json: expected a non-empty `modules` list")
-	for mod in modules if isinstance(modules, list) else ():
-		if not isinstance(mod, str):
-			check(False, f"hooks/hooks.json: module entry must be a string, got {mod!r}")
-			continue
-		target = posixpath.normpath(posixpath.join("hooks", mod))
-		check(target.startswith("hooks/") and (ROOT / target).is_file(), f"hooks/hooks.json: module {mod!r} does not exist")
-		check(any(target.startswith(entry) for entry in shipped),
-			f"hooks/hooks.json: module {target} is outside package.json files; npm installs would not get it")
-
-	# 6c. Claude injects its policy at session start; Cursor reads rules/preferences.md
-	# raw as an always-apply rule without hooks or copied agents. Below, every hook
-	# command in each native manifest names its harness, keeps a sane timeout,
-	# and reaches a shipped script, and the modules those scripts load import cleanly.
-	session_start = (shared_data.get("hooks") or {}).get("SessionStart") or []
-	check(bool(session_start), "hooks/hooks.json: no SessionStart entry (the payload emitter is not wired)")
-	for entry in session_start:
-		check(bool(entry.get("matcher")), "hooks/hooks.json: SessionStart needs a matcher, or it fires on the wrong reason")
-	session_start_commands = [h.get("command", "") for entry in session_start for h in entry.get("hooks") or []]
-	check(
-		any("scripts/emit_payload.py" in c for c in session_start_commands),
-		"hooks/hooks.json: SessionStart does not resolve to scripts/emit_payload.py",
-	)
-
-	# Validate every command in each native manifest.
-	commands = []
-	for filename, harness_name in (("hooks.json", "claude"), ("hooks-codex.json", "codex")):
-		manifest = json.loads((ROOT / "hooks" / filename).read_text())
-		hooks = manifest.get("hooks", {})
-		for required in ("SessionStart", "PreToolUse"):
-			check(bool(hooks.get(required)), f"{filename}: missing {required}")
-		for entries in hooks.values():
-			for entry in entries:
-				for hook in entry.get("hooks", []):
-					command = hook.get("command", "")
-					commands.append(command)
-					check(f"LEOS_AGENT_HARNESS={harness_name}" in command, f"{filename}: hook must explicitly select {harness_name}")
-					check(isinstance(hook.get("timeout"), (int, float)) and 0 < hook["timeout"] <= 10, f"{filename}: invalid timeout")
-	for command in commands:
-		match = re.search(r"(?:\$\{[A-Z_]+\}|\./)?/?((?:scripts|hooks)/[\w./-]+\.py)", command)
-		check(match is not None, f"hooks: cannot find a script path in command {command!r}")
-		if match:
-			target = match.group(1)
-			check((ROOT / target).is_file(), f"hooks: command points at {target}, which does not exist")
-			check(any(target.startswith(entry) for entry in shipped), f"hooks: {target} is outside package.json files; npm installs would not get it")
-
-	# The guard's own modules must import cleanly: a hook that cannot even load
-	# fails open on every dispatch, silently, which is the one failure mode that
-	# looks exactly like everything working.
-	for name in ("dispatch_guard", "dispatch_log", "session_models", "accounting", "usage_scan", "payload", "emit_payload", "compact_nudge", "opencode_skills", "opencode_skills_render"):
+	for name in (
+		"accounting", "ghreview", "handoff", "opencode_skills", "opencode_skills_render",
+		"opencode_version", "pricing", "resolve_attach_target", "review_learnings",
+		"review_peer", "review_worktree", "settings_probe", "state", "usage_bundle",
+		"usage_scan", "watch_review",
+	):
 		path = ROOT / "scripts" / f"{name}.py"
 		check(path.is_file(), f"scripts/{name}.py is missing")
 		if path.is_file():
@@ -637,81 +504,13 @@ def main():
 			except Exception as exc:
 				check(False, f"scripts/{name}.py does not import: {type(exc).__name__}: {exc}")
 
-	# 6d. Determinism is the invariant the whole session-start design rests on.
-	# The emitter's stdout becomes part of a cached prompt prefix; a byte that
-	# varies between two runs -- a stray absolute path, a dict that iterates in a
-	# different order -- turns a cache hit into a full cache write on every
-	# single session, which is exactly the cost this design exists to avoid. Run
-	# it twice, from two different working directories, and require the bytes to
-	# match exactly.
-	emit_script = ROOT / "scripts" / "emit_payload.py"
-	cwds = (str(ROOT), str(ROOT.parent))
-	for harness in installer.HARNESSES:
-		env = dict(os.environ, LEOS_AGENT_HARNESS=harness, LEOS_AGENT_ROOT=str(ROOT))
-		outputs = []
-		for cwd in cwds:
-			result = subprocess.run(
-				[sys.executable, str(emit_script)],
-				stdin=subprocess.DEVNULL,
-				stdout=subprocess.PIPE,
-				stderr=subprocess.PIPE,
-				cwd=cwd,
-				env=env,
-			)
-			check(
-				result.returncode == 0,
-				f"scripts/emit_payload.py ({harness}, cwd={cwd}): exited {result.returncode}: {result.stderr.decode('utf-8', 'replace')}",
-			)
-			check(bool(result.stdout.strip()), f"scripts/emit_payload.py ({harness}, cwd={cwd}): produced no output")
-			outputs.append(result.stdout)
-		check(
-			outputs[0] == outputs[1],
-			f"scripts/emit_payload.py ({harness}): output differs between two runs from different working directories",
-		)
-		text = outputs[0].decode("utf-8", "replace")
-		for needle in ("/Users/", "/home/", str(ROOT)):
-			check(needle not in text, f"scripts/emit_payload.py ({harness}): output contains an absolute path ({needle!r})")
-		check(
-			installer.routing.stanza(harness, installer.routing.load()) in text,
-			f"scripts/emit_payload.py ({harness}): output is missing the routing stanza this machine's config renders",
-		)
-
-	# 4a. The one sentence the payload must keep: the guard refuses a dispatch
-	# that names no model, and a model that does not know that wastes a turn
-	# finding out. Prose elsewhere may be trimmed; this line pays for itself.
-	payload_text = (ROOT / "rules" / "preferences.md").read_text(encoding="utf-8")
-	check(all(tier in payload_text.lower() for tier in ("cheap", "standard", "premium")), "rules/preferences.md: missing three-tier guidance")
-	check("Never pick a child pricier than the parent" in payload_text and "Verify results yourself with evidence" in payload_text,
-		"rules/preferences.md: missing ceiling or verification rule")
-
-	# 5a-twins. The Codex TOMLs are hand-maintained twins of agents/*.md. Nothing
-	# syncs them, so a contract edited into one body and not the other would ship
-	# two different workers under one tier name. Compare the decoded string
-	# exactly.
-	for name in installer.CODEX_AGENTS:
-		md = ROOT / "agents" / f"{name}.md"
-		toml = ROOT / "payload" / "codex-agents" / f"{name}.toml"
-		if not (md.is_file() and toml.is_file()):
-			continue
-		body = md.read_text(encoding="utf-8").split("---", 2)[2].lstrip("\n")
-		match = re.search(r'(?m)^developer_instructions = "(.*)"$', toml.read_text(encoding="utf-8"))
-		try:
-			decoded = json.loads('"' + match.group(1) + '"') if match else None
-		except ValueError:
-			decoded = None
-		check(decoded == body, f"payload/codex-agents/{name}.toml: developer_instructions differs from agents/{name}.md body")
-
-	# 5a-copies. Payload files copied by the installer must carry the provenance
-	# string, or it will mistake its own installed copy for a stranger's file and
-	# refuse to upgrade or remove it. The list is derived from the installer's
-	# own copy sets, so a skill added there can never slip past this check.
-	copied = ["skills/install/SKILL.md"]
-	copied.extend(f"payload/codex-agents/{name}.toml" for name in installer.CODEX_AGENTS)
+	# 5a-copies. Copied OpenCode skills carry PROVENANCE and match skills/.
 	all_portable_skills = {p.parent.name for p in sorted((ROOT / "skills").glob("*/SKILL.md"))}
 	check(
-		set(installer.OPENCODE_SKILLS) | {"install"} == all_portable_skills,
-		f"leo-install.py OPENCODE_SKILLS {set(installer.OPENCODE_SKILLS) | {'install'}!r} != skills/ {all_portable_skills!r}",
+		set(installer.OPENCODE_SKILLS) == all_portable_skills,
+		f"OPENCODE_SKILLS {set(installer.OPENCODE_SKILLS)!r} != skills/ {all_portable_skills!r}",
 	)
+	copied = []
 	for name in installer.OPENCODE_SKILLS:
 		copied.append(f"skills/{name}/SKILL.md")
 		copied.extend(str(p.relative_to(ROOT)) for p in sorted((ROOT / "skills" / name / "reference").glob("*.md")))
@@ -719,29 +518,10 @@ def main():
 		path = ROOT / rel
 		check(path.is_file(), f"{rel}: the installer copies this file, but it does not exist")
 		if path.is_file():
-			check(installer.PROVENANCE in path.read_text(encoding="utf-8"), f"{rel}: must contain {installer.PROVENANCE!r} so the installer recognises its own copy")
+			check(installer.PROVENANCE in path.read_text(encoding="utf-8"),
+				f"{rel}: must contain {installer.PROVENANCE!r} so the installer recognises its own copy")
 
-	# 5a-legacy. Frozen pre-v12 ownership evidence, not an inventory of current
-	# payloads.
-	legacy = json.loads((ROOT / "payload/legacy-copy-hashes.json").read_text())
-	check(legacy.get("schema") == 1, "legacy hashes: unsupported schema")
-	check(bool(re.fullmatch(r"[0-9a-f]{40}", str(legacy.get("source_commit", "")))),
-		"legacy hashes: source must be a full commit SHA")
-	hashes = legacy.get("sha256")
-	check(isinstance(hashes, list) and bool(hashes)
-		and all(isinstance(h, str) and re.fullmatch(r"[0-9a-f]{64}", h) for h in hashes)
-		and hashes == sorted(set(hashes)), "legacy hashes: expected sorted unique SHA-256 digests")
-
-	# 5a-roots. An OpenCode install bakes the absolute plugin root into every
-	# copy it makes. On the next upgrade the installer has to recover
-	# <plugin-root> from that baked path to recognise its own work by hash -- and
-	# when it cannot, the copy reads as a stranger's file, the target reports a
-	# conflict, and the whole transaction aborts. That is not a hypothetical: one
-	# skill file referenced only `<plugin-root>/skills/...`, the root detector
-	# looked only for `/scripts/*.py`, and a single unrecognised file blocked the
-	# entire upgrade. So require the round trip for every copied file, under
-	# roots chosen to be awkward: one containing a plugin directory name, one
-	# containing a space.
+	# 5a-roots. OpenCode <plugin-root> recovery round-trip across awkward paths.
 	for root_text in ("/home/leo/.local/share/leos-agent", "/opt/agents/leos-agent",
 		"/Users/leo/Library/Application Support/leos-agent"):
 		for rel in sorted(set(copied)):
@@ -752,22 +532,13 @@ def main():
 			recovered = [baked.replace(r, installer.PLUGIN_ROOT_TOKEN) for r in installer.candidate_roots(baked)]
 			check(
 				baked == source or source in recovered,
-				f"{rel}: candidate_roots cannot recover the plugin root baked in under {root_text!r}; "
-				"an upgrade would treat this copy as a stranger's file and abort the install",
+				f"{rel}: candidate_roots cannot recover the plugin root baked in under {root_text!r}",
 			)
 
-	# 5a-agents. Claude Code auto-discovers agents/ at the plugin root. The set
-	# must stay in lockstep with the Codex profiles (same names, one policy), and
-	# each definition needs the frontmatter Claude reads. A missing model field
-	# would silently inherit the parent model, which is the failure this tier
-	# exists to prevent.
-	claude_agents = sorted((ROOT / "agents").glob("*.md"))
-	# Retired profiles are no longer installed; their sources may linger until deleted.
-	shipped_agents = [p.stem for p in claude_agents if p.stem not in installer.RETIRED_AGENTS]
-	check(
-		sorted(shipped_agents) == sorted(installer.CODEX_AGENTS),
-		f"agents/: expected exactly the Claude twins of {installer.CODEX_AGENTS}, found {[p.stem for p in claude_agents]}",
-	)
+	# 5a-agents. Claude review profiles live in agents-claude/.
+	claude_agents = sorted((ROOT / "agents-claude").glob("*.md"))
+	check([p.stem for p in claude_agents] == ["leo-lens", "leo-reviewer"],
+		f"agents-claude/: expected leo-lens and leo-reviewer, found {[p.stem for p in claude_agents]}")
 	for agent in claude_agents:
 		rel = agent.relative_to(ROOT)
 		text = agent.read_text(encoding="utf-8")
@@ -776,58 +547,12 @@ def main():
 		name_match = re.search(r"^name:\s*(\S+)", fm, re.MULTILINE)
 		check(name_match is not None and name_match.group(1) == agent.stem, f"{rel}: frontmatter name must be {agent.stem!r}")
 		check(re.search(r"^description:", fm, re.MULTILINE) is not None, f"{rel}: needs description")
-		check(re.search(r"^model:\s*\S", fm, re.MULTILINE) is not None, f"{rel}: needs an explicit model")
 		check(re.search(r"^tools:\s*\S", fm, re.MULTILINE) is not None, f"{rel}: needs an explicit tools allowlist")
-		# Workers never delegate except the reviewer's read-only lenses.
-		if agent.stem != "leo-reviewer":
+		if agent.stem == "leo-lens":
 			check("do not spawn further agents" in text.lower(),
-				f"{rel}: the worker body must keep its no-delegation sentence")
+				f"{rel}: lens body must keep its no-delegation sentence")
 
-	# Unconfigured routing must omit the model key. Writing Claude Code's
-	# "inherit" into an OpenCode agent states a model identifier the harness
-	# cannot resolve, and claims a routing decision nobody made.
-	for harness in ("opencode",):
-		for name in installer.CODEX_AGENTS:
-			fm = installer.native_agent(ROOT, name, harness, {}).split("---", 2)[1]
-			check("model:" not in fm, f"{harness}/{name}: unconfigured routing must omit model:, not invent one")
-			configured = {harness: {"cheap": {"model": "example-model", "effort": None},
-				"standard": {"model": "example-model", "effort": None}}}
-			rendered = installer.native_agent(ROOT, name, harness, configured)
-			check(installer.owned_copy(rendered), f"{harness}/{name}: the installer must recognise its own copy")
-
-	# 5a-routing. The routing region is what makes the economical tier
-	# configurable per machine. Rendering must be total (every harness gets a
-	# stanza), deterministic (or a second install would not report "unchanged"),
-	# and cheaper than the multi-harness prose it replaced.
-	prefs_body = installer.payload_body(ROOT)
-	for marker in (installer.ROUTING_OPEN, installer.ROUTING_CLOSE):
-		check(prefs_body.count(marker) == 1, f"rules/preferences.md: expected exactly one {marker}")
-	check(
-		prefs_body.find(installer.ROUTING_OPEN) < prefs_body.find(installer.ROUTING_CLOSE),
-		"rules/preferences.md: the routing region's closer precedes its opener",
-	)
-	for harness in installer.HARNESSES:
-		rendered = installer.payload_body(ROOT, harness, {})
-		check(bool(installer.routing.stanza(harness, {}).strip()), f"routing: {harness} renders an empty stanza")
-		check(
-			installer.ROUTING_OPEN not in rendered and installer.ROUTING_CLOSE not in rendered,
-			f"routing: {harness}'s rendered payload still carries the region markers",
-		)
-		check(
-			rendered == installer.payload_body(ROOT, harness, {}),
-			f"routing: rendering {harness} twice is not byte-identical",
-		)
-		check(
-			len(rendered.encode("utf-8")) <= 700,
-			f"routing: {harness}'s rendered payload exceeds 700 bytes",
-		)
-
-	# 5c. Plugin-root references. Skill, command, and agent text points at plugin
-	# files through the <plugin-root> placeholder and nothing else (see
-	# plugin_root_violations for why ${CLAUDE_PLUGIN_ROOT} is not portable), and
-	# the OpenCode installer bakes the absolute root into its copies, so every
-	# referenced path must actually exist, or an install ships a command that can
-	# only fail.
+	# 5c. Plugin-root references.
 	for base in BODY_DIRS:
 		for doc in sorted((ROOT / base).rglob("*.md")):
 			text = doc.read_text(encoding="utf-8")
@@ -836,20 +561,7 @@ def main():
 			for ref in sorted({r.rstrip(".") for r in re.findall(r"<plugin-root>/([\w./-]+)", text)}):
 				check((ROOT / ref).exists(), f"{doc.relative_to(ROOT)}: <plugin-root>/{ref} does not exist")
 
-	# 5a-rename. The OpenCode copy of the install skill is renamed to leo-install
-	# by a targeted regex in the installer; if the source name ever changes, that
-	# regex would silently no-op and ship a dir/name mismatch.
-	install_fm = (ROOT / "skills" / "install" / "SKILL.md").read_text(encoding="utf-8").split("---", 2)[1]
-	check(
-		re.search(r"(?m)^name:\s*install\s*$", install_fm) is not None,
-		"skills/install/SKILL.md: frontmatter name must stay 'install'; leo-install.py's OpenCode rename keys on it",
-	)
-
-	# 5b. Invocation split: a skill is either user-invoked (and hidden from the
-	# model's always-loaded skill listing) or deliberately model-invocable. Claude
-	# reads the SKILL.md flag; Codex reads the sibling agents/openai.yaml policy.
-	# Missing either half makes an explicit-only portable skill an unintended
-	# permanent per-session token cost in one of the harnesses.
+	# 5b. Invocation split & Codex policy files.
 	MODEL_INVOCABLE = {"review-pr", "handon"}
 	for skill in sorted((ROOT / "skills").glob("*/SKILL.md")) + sorted((ROOT / "skills-claude").glob("*/SKILL.md")):
 		rel = skill.relative_to(ROOT)
@@ -862,22 +574,15 @@ def main():
 			check(not disabled, f"{rel}: {name} is meant to be model-invocable; remove disable-model-invocation")
 		else:
 			check(disabled, f"{rel}: needs `disable-model-invocation: true`, or add {name!r} to MODEL_INVOCABLE in check.py")
-		# 5b-trigger. The description is the model's only cue to load a
-		# model-invocable skill, and costs bytes in every session's listing.
 		for problem in skill_trigger_problems(frontmatter_description(skill_text), not disabled):
 			check(False, f"{rel}: {problem}")
-
-		# Claude-only skills are never surfaced to Codex. Portable explicit-only
-		# skills need the corresponding Codex policy file as well.
 		if skill.parent.parent.name == "skills":
 			openai_yaml = skill.parent / "agents" / "openai.yaml"
 			if name in MODEL_INVOCABLE:
 				if openai_yaml.exists():
 					text = openai_yaml.read_text(encoding="utf-8")
-					check(
-						"allow_implicit_invocation: false" not in text,
-						f"{openai_yaml.relative_to(ROOT)}: {name} is meant to be model-invocable",
-					)
+					check("allow_implicit_invocation: false" not in text,
+						f"{openai_yaml.relative_to(ROOT)}: {name} is meant to be model-invocable")
 			else:
 				check(openai_yaml.is_file(), f"{openai_yaml.relative_to(ROOT)}: explicit-only Codex skill policy is missing")
 				if openai_yaml.is_file():
@@ -887,13 +592,8 @@ def main():
 						f"{openai_yaml.relative_to(ROOT)}: needs policy.allow_implicit_invocation false",
 					)
 
-	# 7. Installer idempotency, through the shipped CLI. A sandboxed install, a
-	# rerun that must leave every byte alone, and an uninstall that must give the
-	# config directory back exactly as it was, user comments included. Checking
-	# the block helpers alone passed while the installer itself drifted.
-	import tempfile
-	block = installer.build_block(ROOT)
-	check(block.startswith(f'<leos-agent version="{canonical}">'), "block header must carry the version")
+	# 7. OpenCode installer idempotency & frozen v12 cleanup check.
+	check((ROOT / "legacy" / "v12" / "scripts" / "leo-install.py").is_file(), "legacy/v12/scripts/leo-install.py is missing")
 
 	def snapshot(base):
 		return {p.relative_to(base).as_posix(): (p.read_bytes() if p.is_file() else None)
@@ -901,22 +601,23 @@ def main():
 
 	with tempfile.TemporaryDirectory(prefix="leo check ") as tmp:
 		sandbox = Path(tmp)
-		cfgs = {name: sandbox / name for name in ("codex", "opencode", "claude")}
-		for path in (*cfgs.values(), sandbox / "home"):
-			path.mkdir()
+		oc_cfg = sandbox / "opencode"
+		oc_cfg.mkdir()
+		(sandbox / "home").mkdir()
 		user_config = '{\n  // keep this comment\n  "theme": "dark",\n}\n'
-		(cfgs["opencode"] / "opencode.jsonc").write_text(user_config)
-		(cfgs["claude"] / "CLAUDE.md").write_text('# Mine\n\n<leos-agent version="9.9.9">\nold payload\n</leos-agent>\n')
+		(oc_cfg / "opencode.jsonc").write_text(user_config)
 		env = {k: v for k, v in os.environ.items() if k not in ("OPENCODE_CONFIG", "CLAUDE_PLUGIN_ROOT", "PLUGIN_ROOT")}
-		env.update(HOME=str(sandbox / "home"), CODEX_HOME=str(cfgs["codex"]), OPENCODE_CONFIG_DIR=str(cfgs["opencode"]),
-			CLAUDE_CONFIG_DIR=str(cfgs["claude"]), HERMES_HOME=str(sandbox / "hermes"),
+		env.update(
+			HOME=str(sandbox / "home"), CODEX_HOME=str(sandbox / "codex"), OPENCODE_CONFIG_DIR=str(oc_cfg),
+			CLAUDE_CONFIG_DIR=str(sandbox / "claude"), HERMES_HOME=str(sandbox / "hermes"),
 			PI_CODING_AGENT_DIR=str(sandbox / "pi"), XDG_CONFIG_HOME=str(sandbox / "xdg"),
 			LEOS_AGENT_LOCAL_PATH=str(sandbox / "data"), LEOS_AGENT_ROOT=str(ROOT),
 			LEOS_AGENT_PRICE_REFRESH="off", PYTHONDONTWRITEBYTECODE="1",
 			PATH=os.pathsep.join(
 				d for d in os.environ.get("PATH", "").split(os.pathsep)
 				if d and not os.access(os.path.join(d, "opencode"), os.X_OK)
-			))
+			),
+		)
 
 		def install(harness, *flags, run_env=None):
 			result = subprocess.run([sys.executable, str(ROOT / "scripts" / "leo-install.py"), harness, *flags],
@@ -925,60 +626,45 @@ def main():
 				f"{(result.stdout + result.stderr).strip()[-400:]}")
 			return result
 
-		def verify_roundtrip(harness, label, run_env=None):
-			before = snapshot(cfgs[harness])
-			install(harness, run_env=run_env)
-			installed = snapshot(cfgs[harness])
+		def verify_roundtrip(label, run_env=None):
+			before = snapshot(oc_cfg)
+			install("opencode", run_env=run_env)
+			installed = snapshot(oc_cfg)
 			check(installed != before, f"installer idempotency ({label}): the install wrote nothing")
-			rerun = install(harness, run_env=run_env)
-			check(snapshot(cfgs[harness]) == installed, f"installer idempotency ({label}): a rerun changed bytes")
+			rerun = install("opencode", run_env=run_env)
+			check(snapshot(oc_cfg) == installed, f"installer idempotency ({label}): a rerun changed bytes")
 			check("\n0 target(s) changed" in rerun.stdout, f"installer idempotency ({label}): a rerun reported changes")
-			install(harness, "--check", run_env=run_env)
-			install(harness, "--uninstall", run_env=run_env)
-			check(snapshot(cfgs[harness]) == before,
-				f"installer idempotency ({label}): uninstall did not restore the config directory byte for byte")
+			install("opencode", "--check", run_env=run_env)
+			install("opencode", "--uninstall", run_env=run_env)
+			check(snapshot(oc_cfg) == before, f"installer idempotency ({label}): uninstall did not restore bytes")
 
-		for harness in ("codex", "opencode"):
-			verify_roundtrip(harness, harness)
+		verify_roundtrip("opencode")
 		v2_bin = sandbox / "opencode-v2-bin"
 		v2_bin.mkdir()
 		stub = v2_bin / "opencode"
 		stub.write_text("#!/bin/sh\necho 'opencode v2.0.26'\n", encoding="utf-8")
 		stub.chmod(0o755)
 		env_v2 = {**env, "PATH": str(v2_bin) + (os.pathsep + env["PATH"] if env["PATH"] else "")}
-		verify_roundtrip("opencode", "opencode-v2", run_env=env_v2)
-		check((cfgs["opencode"] / "opencode.jsonc").read_text() == user_config, "uninstall changed the user's JSONC")
+		verify_roundtrip("opencode-v2", run_env=env_v2)
+		check((oc_cfg / "opencode.jsonc").read_text() == user_config, "uninstall changed the user's JSONC")
+		install("claude", "--cleanup-v12", "--check")
 
-		install("claude")
-		migrated = (cfgs["claude"] / "CLAUDE.md").read_text()
-		check(migrated == "# Mine\n", "migration did not take back exactly the legacy block")
-		install("claude")
-		check((cfgs["claude"] / "CLAUDE.md").read_text() == migrated, "a second migration changed the file")
-
-	# 8. Malformed markers must raise rather than silently swallow user content.
-	dangling = "# mine\n<leos-agent>\nsecret note\n\nmore notes\n"
-	check(raises_block_error(installer, dangling), "an unclosed <leos-agent> opener must refuse, not swallow content")
-	check(raises_block_error(installer, "stray\n</leos-agent>\n"), "a stray closer must refuse")
-	check(raises_block_error(installer, block + "\n" + block), "two blocks must refuse rather than update only the first")
-
-	# 9. No identifying strings anywhere in the repo's text, and no real home
-	# paths or maintainer name in shipped prompt text.
+	# 9. No identifying strings.
 	for problem in identifying_string_problems(ROOT):
 		check(False, f"identifying strings: {problem}")
 	check(True, "identifying strings")
 
-	# 11. Every script parses with the Python 3.9 grammar.
+	# 11. Python 3.9 floor.
 	for problem in python_floor_problems(ROOT):
 		check(False, f"python floor: {problem}")
 	check(True, "python floor")
 
-	# 12. Every documented `python3 "<plugin-root>/scripts/X.py" ...` line parses
-	# against X.build_parser().
+	# 12. Documented commands parse against build_parser().
 	for problem in documented_command_problems(ROOT):
 		check(False, f"documented command: {problem}")
 	check(True, "documented commands")
 
-	# 13. No em dash in shipped prompt text, the docs, or script strings.
+	# 13. No em dash in shipped prompt text, README, AGENTS.md, or script strings.
 	for problem in em_dash_problems(ROOT):
 		check(False, f"em dashes: {problem}")
 	check(True, "em dashes")

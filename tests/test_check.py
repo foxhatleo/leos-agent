@@ -26,21 +26,21 @@ class TestPluginRootLint(unittest.TestCase):
     def test_a_path_built_from_the_claude_variable_is_refused(self):
         # Claude Code substitutes the braced form when it loads a body; the
         # other five harnesses read it verbatim and run /scripts/doctor.py.
-        for line in ('python3 "${CLAUDE_PLUGIN_ROOT}/scripts/doctor.py" --json',
-                     "Read $CLAUDE_PLUGIN_ROOT/rules/preferences.md first."):
+        for line in ('python3 "${CLAUDE_PLUGIN_ROOT}/scripts/handoff.py" list',
+                     "Read $CLAUDE_PLUGIN_ROOT/scripts/ghreview.py first."):
             with self.subTest(line=line):
                 self.assertTrue(check.plugin_root_violations(line + "\n"))
 
     def test_naming_the_variable_as_a_place_to_look_is_fine(self):
         text = ("Resolve the plugin root from `LEOS_AGENT_ROOT`, `$CLAUDE_PLUGIN_ROOT`,\n"
-                "`PLUGIN_ROOT`, or the nearest ancestor containing `rules/preferences.md`.\n")
+                "`PLUGIN_ROOT`, or the nearest ancestor containing `scripts/ghreview.py`.\n")
         self.assertEqual(check.plugin_root_violations(text), [])
 
     def test_every_script_invocation_goes_through_the_placeholder(self):
-        self.assertEqual(check.plugin_root_violations('python3 "<plugin-root>/scripts/doctor.py" --json\n'), [])
-        for line in ("python3 /opt/leos-agent/scripts/doctor.py", "   python3 scripts/doctor.py --json",
-                     'python3 "$ROOT/scripts/doctor.py"', "FOO=1 python3 scripts/doctor.py",
-                     "true && python3 scripts/doctor.py"):
+        self.assertEqual(check.plugin_root_violations('python3 "<plugin-root>/scripts/handoff.py" list\n'), [])
+        for line in ("python3 /opt/leos-agent/scripts/handoff.py", "   python3 scripts/handoff.py list",
+                     'python3 "$ROOT/scripts/handoff.py"', "FOO=1 python3 scripts/handoff.py",
+                     "true && python3 scripts/handoff.py"):
             with self.subTest(line=line):
                 self.assertTrue(check.plugin_root_violations(line + "\n"))
 
@@ -166,8 +166,8 @@ class TestTheGateFailsOnPlantedViolations(unittest.TestCase):
             base = Path(tmp)
             copy = base / "repo"
             shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns(".git", ".claude", "__pycache__", "node_modules", "tests"))
-            doctor = copy / "skills" / "doctor" / "SKILL.md"
-            doctor.write_text(doctor.read_text(encoding="utf-8").replace(
+            review_usage = copy / "skills" / "review-usage" / "SKILL.md"
+            review_usage.write_text(review_usage.read_text(encoding="utf-8").replace(
                 "---\n", "---\nallowed-tools:\n  - Bash(gh pr view *)\n", 1), encoding="utf-8")
             handoff = copy / "skills" / "handoff" / "SKILL.md"
             handoff.write_text(handoff.read_text(encoding="utf-8")
@@ -187,7 +187,7 @@ class TestTheGateFailsOnPlantedViolations(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         failures = [line for line in result.stderr.splitlines() if line.startswith("FAIL ")]
         self.assertEqual(len(failures), 2, result.stderr)
-        self.assertIn("skills/doctor/SKILL.md: non-portable frontmatter ['allowed-tools']", failures[0])
+        self.assertIn("skills/review-usage/SKILL.md: non-portable frontmatter ['allowed-tools']", failures[0])
         self.assertIn("skills/handoff/SKILL.md: builds a path from CLAUDE_PLUGIN_ROOT", failures[1])
 
 
@@ -236,10 +236,10 @@ class TestIdentifyingStringGate(unittest.TestCase):
         self.assertNotIn("someone-real", problems[0])
 
     def test_the_maintainer_name_fails_in_prompt_text_only(self):
-        root = self.tree({"skills/x/SKILL.md": "Ask Leo first.\n", "agents/a.md": "Leo's call.\n",
+        root = self.tree({"skills/x/SKILL.md": "Ask Leo first.\n", "agents-claude/a.md": "Leo's call.\n",
                           "scripts/s.py": "# Leo wrote this\n"})
         problems = check.identifying_string_problems(root)
-        self.assertEqual(sorted(p.split(":")[0] for p in problems), ["agents/a.md", "skills/x/SKILL.md"])
+        self.assertEqual(sorted(p.split(":")[0] for p in problems), ["agents-claude/a.md", "skills/x/SKILL.md"])
 
     def test_deny_hash_flag_prints_the_digest(self):
         run = subprocess.run([sys.executable, str(ROOT / "scripts" / "check.py"), "--deny-hash", "Word"],

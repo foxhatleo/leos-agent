@@ -1,5 +1,4 @@
-"""Hermes plugin: deferred skills, one policy section, and session-start price refresh."""
-import json
+"""Hermes plugin: portable workflow skills and installer command."""
 import logging
 import os
 from pathlib import Path
@@ -14,42 +13,19 @@ logger = logging.getLogger(__name__)
 _BLOCK_SCALAR_RE = re.compile(r"^([|>])([+-])?\d*$")
 
 
-def _python(script, args=(), event=None, timeout=10):
-    # Isolate common module names such as state/routing from Hermes's Python
-    # process. The same CLI contract is used by the JavaScript adapters.
-    return subprocess.run([sys.executable, str(PLUGIN_ROOT / "scripts" / script), *args],
-                          input=json.dumps(event or {}), capture_output=True, text=True,
-                          timeout=timeout, env={**os.environ, "LEOS_AGENT_HARNESS": HARNESS,
-                                                "LEOS_AGENT_ROOT": str(PLUGIN_ROOT)})
+def _python(script, args=(), timeout=60):
+    return subprocess.run(
+        [sys.executable, str(PLUGIN_ROOT / "scripts" / script), *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env={**os.environ, "LEOS_AGENT_HARNESS": HARNESS, "LEOS_AGENT_ROOT": str(PLUGIN_ROOT)},
+    )
 
 
 def _run_install(*args):
     result = _python("leo-install.py", (HARNESS, *args), timeout=60)
     return (result.stdout + ("\n" + result.stderr if result.stderr.strip() else "")).strip()
-
-
-def _payload_section(info=None):
-    """Hermes freezes this section per session; no dynamic per-turn injection."""
-    del info
-    try:
-        result = _python("emit_payload.py")
-        if result.returncode == 0:
-            return result.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        pass
-    logger.warning("leos-agent policy bridge failed; inspect plugin diagnostics")
-    return ""
-
-
-def _on_session_start(**_):
-    if os.environ.get("LEOS_AGENT_PRICE_REFRESH") == "off" or os.environ.get("EVAL_LEOS_AGENT_PRICE_REFRESH") == "off":
-        return
-    try:
-        subprocess.Popen([sys.executable, str(PLUGIN_ROOT / "scripts/pricing.py"), "refresh"],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
-    except OSError:
-        logger.warning("leos-agent price refresh could not start")
 
 
 def _parse_yaml_scalar(lines, start_index, raw_value):
@@ -114,12 +90,6 @@ def _skill_description(skill):
 def register(ctx):
     for skill in sorted((PLUGIN_ROOT / "skills").glob("*/SKILL.md")):
         ctx.register_skill("leo-" + skill.parent.name, skill, description=_skill_description(skill))
-    ctx.register_hook("on_session_start", _on_session_start)
-    section = getattr(ctx, "register_system_prompt_section", None)
-    if section is not None:
-        section("leos-agent", _payload_section, position="after_memory", max_chars=4000)
-    else:
-        logger.warning("leos-agent requires a Hermes version supporting system prompt sections")
 
     def leo_install(args=""):
         try:
@@ -127,4 +97,5 @@ def register(ctx):
         except ValueError:
             tokens = args.split()
         return _run_install(*tokens)
-    ctx.register_command("leo-install", leo_install, description="Install, check, or remove Leo's Hermes integration.")
+
+    ctx.register_command("leo-install", leo_install, description="Clean up legacy v12 files for Hermes.")

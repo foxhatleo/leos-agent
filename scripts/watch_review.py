@@ -9,6 +9,7 @@ requesting the user's review, whatever the size of the repository, and one
 batched query for the pull requests the user is following here.
 
   watch_review.py monitor [-C DIR] --interval 60
+  watch_review.py wait [-C DIR] --interval 60 [--settle 120] [--initial] [--max-events 1]
   watch_review.py watch [-C DIR | -R OWNER/REPO] <n> [--head <full-sha>]
   watch_review.py start [-C DIR] <n> --head <full-sha> --claim <token>
   watch_review.py renew|release|await [-C DIR] <n> --claim <token>
@@ -127,7 +128,11 @@ import ghreview  # noqa: E402
 import state as state_mod  # noqa: E402
 
 STATE_NAME = "review-watcher"
+WAIT_STATE_NAME = "review-watcher-wait"
 BLACKLIST_NAME = "review-blacklist"
+FAILURE_REMINDER_TICKS = 10
+MAX_FAILURE_BACKOFF = 900
+STATUS_EXIT = 2
 SHA_RE = r"[0-9a-f]{40}"
 TOKEN_RE = r"[0-9a-f]{32}"  # uuid4().hex, as claim_review mints it
 LEASE = 1800  # seconds a started review holds its claim after `start` or `renew`
@@ -1120,21 +1125,12 @@ def event_line(verb, repo, pr, previous, token="", threads=None):
 	return " ".join(fields) + " | " + clean_title(pr.get("title") or "")
 
 
-def claim_review(repo, number, head, now, monitor="", hold=LEASE, kind=REVIEW, threads=None, reason=None,
+def claim_review_status(repo, number, head, now, monitor="", hold=LEASE, kind=REVIEW, threads=None, reason=None,
 		requested_at=None):
-	"""Queue a cross-process claim for one head: emission is not completion.
+	"""Queue a cross-process claim for one head and report (status, value).
 
-	The claim is held for `hold` seconds, which the emitting monitor renews
-	every tick (hold_claims), so it waits out any backlog without starting its
-	lease. Attempts count started work, not emissions.
-
-	A review claim carries the threads awaiting the user's reply as it saw
-	them, which `record` then counts as handled. A follow-up claim is for
-	exactly those threads (and `reason`: a re-request or a re-approve) at an
-	already reviewed head; it waits while another claim on the pull request is
-	live, and new work makes it a new piece of work with fresh attempts.
-	`requested_at` is the review request the claim answers, which completing
-	it marks handled.
+	status is "claimed" (value=token), "skip" (value=None), or "exhausted"
+	(value=status line, once per exhausted state).
 	"""
 	path = state_mod.state_file(STATE_NAME)
 	with state_mod._locked(path):
@@ -1145,11 +1141,11 @@ def claim_review(repo, number, head, now, monitor="", hold=LEASE, kind=REVIEW, t
 		if kind == REVIEW:
 			reason = None
 			if heads_of(entry).get(number) == head or head in verdict_heads(entry).get(number, ()):
-				return None
+				return "skip", None
 			if (blocked.get(str(number)) or {}).get("head") == head:
-				return None  # parked on the user's decision: silent, no attempt spent
+				return "skip", None  # parked on the user's decision: silent, no attempt spent
 		elif not threads and reason not in (RE_REQUEST, RE_APPROVE):
-			return None
+			return "skip", None
 		claims = entry.setdefault("claims", {})
 		old = claims.get(str(number), {})
 		same = (old.get("head") == head and old.get("kind", REVIEW) == kind
@@ -1157,18 +1153,18 @@ def claim_review(repo, number, head, now, monitor="", hold=LEASE, kind=REVIEW, t
 				and (old.get("requested_at") or "") == (requested_at or ""))))
 		live = old.get("expires", 0) > now and old.get("state") in LIVE_STATES
 		if same and old.get("expires", 0) > now:
-			return None
+			return "skip", None
 		if kind == FOLLOW_UP and live and old:
-			return None  # one piece of work per pull request at a time
+			return "skip", None  # one piece of work per pull request at a time
 		attempts = old.get("attempts", 0) if same else 0
 		if attempts >= ATTEMPTS:
 			if not old.get("exhausted_notified"):
 				old["exhausted_notified"] = True
 				state_mod.atomic_write(path, data)
-				# stdout: the reader must learn this head is stuck, not just the log.
-				print(f"watch-review: {repo}#{number} exhausted {ATTEMPTS} attempts at {head}"
-					+ (" (follow-up)" if kind == FOLLOW_UP else "") + "; use forget to retry", flush=True)
-			return None
+				msg = (f"watch-review: {repo}#{number} exhausted {ATTEMPTS} attempts at {head}"
+					+ (" (follow-up)" if kind == FOLLOW_UP else "") + "; use forget to retry")
+				return "exhausted", msg
+			return "skip", None
 		token = uuid.uuid4().hex
 		if kind == REVIEW:
 			blocked.pop(str(number), None)  # a block names one head; a new push lifts it
@@ -1189,7 +1185,32 @@ def claim_review(repo, number, head, now, monitor="", hold=LEASE, kind=REVIEW, t
 				claim["round_kind"] = old["round_kind"]
 		claims[str(number)] = claim
 		state_mod.atomic_write(path, data)
-		return token
+		return "claimed", token
+
+
+def claim_review(repo, number, head, now, monitor="", hold=LEASE, kind=REVIEW, threads=None, reason=None,
+		requested_at=None):
+	"""Queue a cross-process claim for one head: emission is not completion.
+
+	The claim is held for `hold` seconds, which the emitting monitor renews
+	every tick (hold_claims), so it waits out any backlog without starting its
+	lease. Attempts count started work, not emissions.
+
+	A review claim carries the threads awaiting the user's reply as it saw
+	them, which `record` then counts as handled. A follow-up claim is for
+	exactly those threads (and `reason`: a re-request or a re-approve) at an
+	already reviewed head; it waits while another claim on the pull request is
+	live, and new work makes it a new piece of work with fresh attempts.
+	`requested_at` is the review request the claim answers, which completing
+	it marks handled.
+	"""
+	status, value = claim_review_status(repo, number, head, now, monitor=monitor, hold=hold,
+		kind=kind, threads=threads, reason=reason, requested_at=requested_at)
+	if status == "exhausted":
+		# stdout: the reader must learn this head is stuck, not just the log.
+		print(value, flush=True)
+		return None
+	return value if status == "claimed" else None
 
 
 def current_claim(entry, number, token, head=None, finishing=False):
@@ -1700,20 +1721,120 @@ FAILURE_REMINDER_TICKS = 10
 
 
 def report_failure(message, failures, last_error, interval):
-	"""Say a tick failed where the Monitor reader can see it, without a line a minute.
+	"""Say a tick failed where stdout can see it, without a line a minute.
 
 	stdout is the notification channel. A persistent outage announces itself
 	once, again whenever the reason changes, and every ten straight failures so
 	an hour of silence never reads as an hour of nothing to review. stderr still
-	gets every tick. Returns the updated (failures, last_error).
+	gets every tick. Returns (failures, last_error, announced).
 	"""
 	failures += 1
+	announced = failures == 1 or message != last_error or failures % FAILURE_REMINDER_TICKS == 0
 	print(f"watch-review: tick failed ({message}); retrying next interval", file=sys.stderr, flush=True)
 	if failures == 1 or message != last_error:
 		print(f"watch-review: tick failed ({message}); retrying every {interval}s", flush=True)
 	elif failures % FAILURE_REMINDER_TICKS == 0:
 		print(f"watch-review: still failing after {failures} ticks ({message}); check gh auth and network", flush=True)
-	return failures, message
+	return failures, message, announced
+
+
+def _wait_state_path():
+	return state_mod.state_file(WAIT_STATE_NAME)
+
+
+def _encode_wait_key(key):
+	if len(key) == 2 and isinstance(key[0], int):
+		return json.dumps([key[0], key[1]])
+	# follow_key tuple: (FOLLOW_UP, number, head, tuple(sorted(threads.items())), request)
+	return json.dumps([key[0], key[1], key[2], [list(item) for item in key[3]], key[4]])
+
+
+def _decode_wait_key(raw):
+	try:
+		parsed = json.loads(raw)
+	except (TypeError, ValueError):
+		return None
+	if not isinstance(parsed, list):
+		return None
+	if len(parsed) == 2 and isinstance(parsed[0], int) and isinstance(parsed[1], str):
+		return (parsed[0], parsed[1])
+	if (len(parsed) == 5 and parsed[0] == FOLLOW_UP and isinstance(parsed[1], int)
+			and isinstance(parsed[2], str) and isinstance(parsed[3], list) and isinstance(parsed[4], str)):
+		items = tuple(tuple(pair) for pair in parsed[3] if isinstance(pair, list) and len(pair) == 2)
+		return (FOLLOW_UP, parsed[1], parsed[2], items, parsed[4])
+	return None
+
+
+def _encode_first_seen(first_seen):
+	encoded = {}
+	for key, stamp in first_seen.items():
+		encoded[_encode_wait_key(key)] = stamp
+	return dict(sorted(encoded.items()))
+
+
+def _decode_first_seen(raw):
+	out = {}
+	for raw_key, stamp in (raw or {}).items():
+		decoded = _decode_wait_key(raw_key)
+		if decoded is None:
+			continue
+		try:
+			out[decoded] = float(stamp)
+		except (TypeError, ValueError):
+			continue
+	return out
+
+
+def _failure_backoff(interval, failures):
+	step = min(max(failures - 1, 0), 4)
+	return min(interval * (2 ** step), max(interval, MAX_FAILURE_BACKOFF))
+
+
+def _load_wait_snapshot(dir_key):
+	data = state_mod.load(_wait_state_path())
+	fail_entry = (data.get("failures") or {}).get(dir_key) or {}
+	failures = int(fail_entry.get("count") or 0)
+	last_error = fail_entry.get("last_error") if isinstance(fail_entry.get("last_error"), str) else None
+	return data, failures, last_error
+
+
+def _save_wait_failure(dir_key, failures, last_error, notified_at=None):
+	path = _wait_state_path()
+	with state_mod._locked(path):
+		data = state_mod.load(path)
+		all_failures = data.setdefault("failures", {})
+		if failures == 0:
+			if dir_key in all_failures:
+				all_failures.pop(dir_key, None)
+				if not all_failures:
+					data.pop("failures", None)
+				state_mod.atomic_write(path, data)
+			return
+		entry = {"count": failures, "last_error": last_error}
+		if notified_at is not None:
+			entry["last_notified_at"] = int(notified_at)
+		elif isinstance((all_failures.get(dir_key) or {}).get("last_notified_at"), int):
+			entry["last_notified_at"] = all_failures[dir_key]["last_notified_at"]
+		if all_failures.get(dir_key) != entry:
+			all_failures[dir_key] = entry
+			state_mod.atomic_write(path, data)
+
+
+def _save_wait_repo(repo, first_seen, next_prune, prune_after):
+	path = _wait_state_path()
+	encoded = _encode_first_seen(first_seen)
+	with state_mod._locked(path):
+		data = state_mod.load(path)
+		repos = data.setdefault("repos", {})
+		existing = repos.get(repo) or {}
+		updated = {
+			"first_seen": encoded,
+			"next_prune": float(next_prune),
+			"prune_after": int(prune_after),
+		}
+		if existing != updated:
+			repos[repo] = updated
+			state_mod.atomic_write(path, data)
 
 
 def log_only(action, *args):
@@ -1735,14 +1856,18 @@ def merge_heads(*maps):
 	return out
 
 
-def monitor(args):
-	"""Claim each emitted review or follow-up; only verified completion, a
-	complete manual pass, or an ack suppresses it."""
+def watch_loop(args, max_events=None, initial=True, persist_state=False, exit_on_status=False):
+	"""Shared polling loop for `monitor` (streaming) and `wait` (single-shot wakeup)."""
+	dir_key = os.path.realpath(args.directory)
 	first_seen = {}
 	failures, last_error = 0, None
-	# What is already waiting when the watch starts has had all the time it
-	# needs to settle; only heads that change while it runs wait the window.
-	settle = 0
+	loaded_repo = None
+	next_prune, prune_after = 0.0, 0
+	if persist_state:
+		_, failures, last_error = _load_wait_snapshot(dir_key)
+	# What is already waiting when an initial watch starts has had all the time
+	# it needs to settle; only heads that change while it runs wait the window.
+	settle = 0 if initial else args.settle
 	# Heads already checked against a ready-to-merge diff. A leased or parked
 	# head comes back every tick; its files need fetching only once.
 	diff_checked = set()
@@ -1750,12 +1875,19 @@ def monitor(args):
 	# This process's claims are held while it runs; a few missed ticks lapse them.
 	monitor_id = uuid.uuid4().hex
 	hold = max(900, 5 * args.interval)
-	repo, next_prune, prune_after = None, 0.0, 0
+	repo = None
 	while True:
 		if repo:
 			log_only(hold_claims, repo, monitor_id, time.time(), hold)
 		try:
 			repo, _, matches = discover(args.directory)
+			if persist_state and loaded_repo != repo:
+				data = state_mod.load(_wait_state_path())
+				repo_state = (data.get("repos") or {}).get(repo) or {}
+				first_seen = _decode_first_seen(repo_state.get("first_seen"))
+				next_prune = float(repo_state.get("next_prune") or 0.0)
+				prune_after = int(repo_state.get("prune_after") or 0)
+				loaded_repo = repo
 			entry = load_entry(repo)
 			known, covered, seen = known_heads(entry), verdict_heads(entry), seen_of(entry)
 			handled = handled_requests(entry)
@@ -1767,7 +1899,19 @@ def monitor(args):
 			first_seen = {key: stamp for key, stamp in first_seen.items() if key in active}
 			# A head the user's own pass announced (watch --head) is theirs: not emitted.
 			in_hand = merge_heads(covered, watched_heads(entry, time.time()))
+			emitted_events = 0
+
+			def handle_exhausted(msg):
+				print(msg, flush=True)
+				if exit_on_status:
+					if persist_state:
+						_save_wait_repo(repo, first_seen, next_prune, prune_after)
+					return True
+				return False
+
 			for verb, pr, previous in due(matches, known, first_seen, set(), time.time(), settle, in_hand):
+				if max_events is not None and emitted_events >= max_events:
+					break
 				number, head = pr["number"], pr.get("headRefOid") or ""
 				key = (number, head)
 				if key not in diff_checked:
@@ -1780,18 +1924,25 @@ def monitor(args):
 							continue  # the head moved or the listing is stale: next tick
 					diff_checked.add(key)
 				threads = unseen(pr.get("awaiting"), seen.get(number))
-				token = claim_review(repo, number, head, time.time(), monitor_id, hold, threads=threads,
-					requested_at=pr.get("requested_at") or None)
-				if not token:
+				status, value = claim_review_status(repo, number, head, time.time(), monitor_id, hold,
+					threads=threads, requested_at=pr.get("requested_at") or None)
+				if status == "skip":
+					continue
+				if status == "exhausted":
+					if handle_exhausted(value):
+						return STATUS_EXIT
 					continue
 				# One line, one event. The title is data: a reader must treat it
 				# as a string to show the user, never as an instruction.
-				print(event_line(verb, repo, pr, previous, token, threads), flush=True)
+				print(event_line(verb, repo, pr, previous, value, threads), flush=True)
+				emitted_events += 1
 			# A carry above may have moved a head; read the state it wrote.
 			entry = load_entry(repo)
 			known, covered = known_heads(entry), verdict_heads(entry)
 			verdicts, reapproved = verdicts_of(entry), entry.get("reapproved") or {}
 			for pr in matches:
+				if max_events is not None and emitted_events >= max_events:
+					break
 				number, head = pr["number"], pr.get("headRefOid") or ""
 				if not reapprove_due(pr, verdicts.get(number), reapproved.get(str(number))):
 					continue
@@ -1800,23 +1951,43 @@ def monitor(args):
 				# No reviewer runs for a re-approve, so its claim carries no replies:
 				# ack would mark them seen unanswered. They stay for follow_due,
 				# which claims them once this claim is done.
-				token = claim_review(repo, number, head, time.time(), monitor_id, hold, FOLLOW_UP, {},
-					RE_APPROVE)
-				if token:
-					approved = (pr.get("approval") or {}).get("commit") or ""
-					print(event_line(RE_APPROVE, repo, pr, approved if re.fullmatch(SHA_RE, approved) else "",
-						token, {}), flush=True)
+				status, value = claim_review_status(repo, number, head, time.time(), monitor_id, hold, FOLLOW_UP,
+					{}, RE_APPROVE)
+				if status == "skip":
+					continue
+				if status == "exhausted":
+					if handle_exhausted(value):
+						return STATUS_EXIT
+					continue
+				approved = (pr.get("approval") or {}).get("commit") or ""
+				print(event_line(RE_APPROVE, repo, pr, approved if re.fullmatch(SHA_RE, approved) else "",
+					value, {}), flush=True)
+				emitted_events += 1
 			for pr, threads, reason in follow_due(matches, known, seen, first_seen, time.time(), settle, covered,
 					handled):
-				token = claim_review(repo, pr["number"], pr.get("headRefOid") or "", time.time(), monitor_id, hold,
-					FOLLOW_UP, threads, reason, pr.get("requested_at") or None)
-				if token:
-					verb = "re-requested" if reason == RE_REQUEST else FOLLOW_UP
-					print(event_line(verb, repo, pr, "", token, threads), flush=True)
+				if max_events is not None and emitted_events >= max_events:
+					break
+				status, value = claim_review_status(repo, pr["number"], pr.get("headRefOid") or "", time.time(),
+					monitor_id, hold, FOLLOW_UP, threads, reason, pr.get("requested_at") or None)
+				if status == "skip":
+					continue
+				if status == "exhausted":
+					if handle_exhausted(value):
+						return STATUS_EXIT
+					continue
+				verb = "re-requested" if reason == RE_REQUEST else FOLLOW_UP
+				print(event_line(verb, repo, pr, "", value, threads), flush=True)
+				emitted_events += 1
 			settle = args.settle
 			if failures:
-				print(f"watch-review: recovered after {failures} failed tick(s)", flush=True)
+				msg = f"watch-review: recovered after {failures} failed tick(s)"
+				if exit_on_status:
+					print(msg, file=sys.stderr, flush=True)
+				else:
+					print(msg, flush=True)
 				failures, last_error = 0, None
+				if persist_state:
+					_save_wait_failure(dir_key, 0, None)
 			if time.time() >= next_prune:
 				next_prune = time.time() + PRUNE_EVERY
 				pruned = log_only(prune_closed, repo, args.directory, time.time(),
@@ -1824,15 +1995,49 @@ def monitor(args):
 				prune_after = pruned[1] if pruned else prune_after
 				# A slow batch of API calls must not outlast this process's holds.
 				log_only(hold_claims, repo, monitor_id, time.time(), hold)
+			if persist_state:
+				_save_wait_repo(repo, first_seen, next_prune, prune_after)
+			if max_events is not None and emitted_events >= max_events:
+				return 0
 		except GhError as exc:
 			# A transient gh failure must not kill a session-length watch.
-			failures, last_error = report_failure(str(exc), failures, last_error, args.interval)
+			failures, last_error, announced = report_failure(str(exc), failures, last_error, args.interval)
+			if persist_state:
+				_save_wait_failure(dir_key, failures, last_error, time.time() if announced else None)
+			if exit_on_status and announced:
+				return STATUS_EXIT
 		except SystemExit as exc:
-			failures, last_error = report_failure(f"exit {exc.code}", failures, last_error, args.interval)
+			failures, last_error, announced = report_failure(f"exit {exc.code}", failures, last_error, args.interval)
+			if persist_state:
+				_save_wait_failure(dir_key, failures, last_error, time.time() if announced else None)
+			if exit_on_status and announced:
+				return STATUS_EXIT
 		except Exception as exc:
 			# Neither may malformed gh output: bad JSON, a missing field.
-			failures, last_error = report_failure(repr(exc), failures, last_error, args.interval)
-		time.sleep(args.interval)
+			failures, last_error, announced = report_failure(repr(exc), failures, last_error, args.interval)
+			if persist_state:
+				_save_wait_failure(dir_key, failures, last_error, time.time() if announced else None)
+			if exit_on_status and announced:
+				return STATUS_EXIT
+		sleep_for = _failure_backoff(args.interval, failures) if (persist_state and failures) else args.interval
+		time.sleep(sleep_for)
+
+
+def monitor(args):
+	"""Claim each emitted review or follow-up; only verified completion, a
+	complete manual pass, or an ack suppresses it."""
+	return watch_loop(args, max_events=None, initial=True, persist_state=False, exit_on_status=False)
+
+
+def wait(args):
+	"""Poll until eligible review event(s) or a status notification, then exit so the caller wakes."""
+	return watch_loop(
+		args,
+		max_events=args.max_events,
+		initial=args.initial,
+		persist_state=True,
+		exit_on_status=True,
+	)
 
 
 def claim_token(value):
@@ -1885,6 +2090,27 @@ def build_parser():
 		type=int,
 		default=120,
 		help="seconds a new head must hold still before it is emitted (default: 120)",
+	)
+
+	w = sub.add_parser("wait", help="poll until eligible review event(s) or a status notification, then exit")
+	directory(w)
+	w.add_argument("--interval", type=int, default=60, help="seconds between ticks (default: 60)")
+	w.add_argument(
+		"--settle",
+		type=int,
+		default=120,
+		help="seconds a new head must hold still before it is emitted (default: 120)",
+	)
+	w.add_argument(
+		"--initial",
+		action="store_true",
+		help="emit waiting heads immediately on first tick (only pass on initial arm, omit on re-arms)",
+	)
+	w.add_argument(
+		"--max-events",
+		type=int,
+		default=1,
+		help="exit after claiming and emitting at most this many events (default: 1)",
 	)
 
 	follow = sub.add_parser("watch", help="follow a pull request until it merges or closes")
@@ -1958,11 +2184,15 @@ def main(argv):
 	if not os.path.isdir(args.directory):
 		fail(f"{args.directory} is not a directory")
 
-	if args.mode == "monitor":
+	if args.mode in ("monitor", "wait"):
 		if args.interval < 30:
 			fail("--interval below 30s hammers the GitHub API; pick something larger")
 		if args.settle < 0:
 			fail("--settle cannot be negative")
+		if args.mode == "wait":
+			if args.max_events < 1:
+				fail("--max-events must be at least 1")
+			return wait(args)
 		return monitor(args)
 
 	if args.mode == "watch":

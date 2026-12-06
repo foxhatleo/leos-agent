@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare a release using 12.YYYYMMDDXX.0 (UTC, serial 00 through 99).
+"""Prepare a release using 13.YYYYMMDDXX.0 (UTC, serial 00 through 99).
 
 Run explicitly for a release, never from a commit hook. Validate every rewrite
 before replacing files, and restore previous contents if a replacement fails.
@@ -39,6 +39,9 @@ def current_version(root):
 	return match.group(1)
 
 
+MAJOR = 13
+
+
 def next_version(current):
 	match = re.fullmatch(r"(\d+)\.(\d+)\.\d+", current)
 	if match is None:
@@ -46,16 +49,16 @@ def next_version(current):
 	major, minor = match.groups()
 	date = today().strftime("%Y%m%d")
 	serial = 0
-	if major == "12" and len(minor) == 10:
+	if int(major) == MAJOR and len(minor) == 10:
 		if minor[:8] > date:
 			raise BumpError("refusing a release older than the current version's UTC date")
 		if minor[:8] == date:
 			serial = int(minor[8:]) + 1
 	if serial > 99:
 		raise BumpError(f"{date} already has 100 releases; wait for the next UTC day")
-	if int(major) > 12:
+	if int(major) > MAJOR:
 		raise BumpError("refusing to downgrade a future major version")
-	return f"12.{date}{serial:02d}.0"
+	return f"{MAJOR}.{date}{serial:02d}.0"
 
 
 def rewrite_json_version(text, old, new, label):
@@ -87,6 +90,7 @@ def rewrite_readme(text, old, new, label):
 # Release-owned files. Commit hooks never stage these files.
 REWRITE = {
 	"package.json": rewrite_json_version,
+	".antigravity-plugin/plugin.json": rewrite_json_version,
 	".claude-plugin/plugin.json": rewrite_json_version,
 	".codex-plugin/plugin.json": rewrite_json_version,
 	".cursor-plugin/plugin.json": rewrite_json_version,
@@ -137,7 +141,7 @@ def rewrite_all(root, old, new, dry_run=False):
 def do_check(root):
 	old = current_version(root)
 	date = today().strftime("%Y%m%d")
-	match = re.fullmatch(r"12\.(\d{8})\d{2}\.0", old)
+	match = re.fullmatch(rf"{MAJOR}\.(\d{{8}})\d{{2}}\.0", old)
 	if match and match.group(1) == date:
 		print(f"{old} is today's version")
 		return 0

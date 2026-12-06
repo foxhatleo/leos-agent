@@ -7,9 +7,9 @@ independent check by a reader who did not raise it and has not seen the
 argument for it. Non-blocking findings are not sent here; you validate them
 yourself (§3).
 
-- Batch: one `leo-lens` dispatch for all blocking findings of this review,
-  never one per finding. Standard tier by default, premium only when the
-  reviewer is premium and the finding needs it; never cheap. It is a lens, so
+- Batch: one fresh-context validator lens dispatch for all blocking findings of
+  this review, never one per finding (`leos-agent:leo-lens` on Claude, `self` on
+  Antigravity). Use a capable model when the host dispatch tool offers `model`;
   delegation stays one level deep.
 - Brief: SHA, BASE, PR number, OWNER/REPO, absolute plugin root, the path to
   this file, and for each finding an id, `path:line` (side) and the claimed
@@ -19,17 +19,17 @@ yourself (§3).
   lower severity when the evidence shows a smaller real problem; the verdict
   follows what remains. `UNCERTAIN`: stage it as `major`, not blocking, and say
   why in the report.
-- If no lens can run (no `leo-lens`, the guard refuses it, or nesting is
-  unavailable), re-read each cited line yourself as a fresh pass and say in
-  the report that the validation was not independent.
+- If no independent lens can run (or nesting is unavailable), re-read each
+  cited line yourself as a fresh pass and say in the report that the
+  validation was not independent.
 - Record each result in the stage input's optional `validation` list, which
   stage keeps with the verdict, and report it with its evidence line:
   `{"path": "src/a.ts", "line": 42, "result": "CONFIRMED", "independent": true,
   "evidence": "…"}`. `independent` is false when you checked it yourself.
 
 A large review with many non-blocking candidates may still hand them to one
-validator lens per batch (cheap tier for factual checks, standard otherwise),
-never the lens that raised them.
+validator lens per batch (passing a cheaper model via `model` for factual
+checks where supported), never the lens that raised them.
 
 ## Validator lens
 

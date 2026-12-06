@@ -20,7 +20,6 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
-import dispatch_log  # noqa: E402
 
 
 def load(name, filename):
@@ -80,12 +79,10 @@ class TestContents(BundleCase):
     def test_the_archive_stands_alone(self):
         names = set(self.build("--since", "7d").namelist())
         for expected in ("README.md", "usage-7d.json", "usage-7d.txt", "environment.txt", "plugin.json",
-                         "sources.md", "routing-show.txt", "guard-report.txt", "model-prices.json",
+                         "sources.md", "model-prices.json",
                          "scanner/usage_scan.py", "scanner/accounting.py", "scanner/settings_probe.py",
-                         "scanner/dispatch_log.py", "scanner/pricing.py"):
+                         "scanner/pricing.py"):
             self.assertIn(expected, names)
-        for harness in self.bundle.routing.HARNESSES:
-            self.assertIn("doctor-%s.json" % harness, names)
         self.assertFalse(any(n.endswith(".error.txt") for n in names))
         self.assertNotIn("dispatch.jsonl", " ".join(names))
 
@@ -105,24 +102,12 @@ class TestContents(BundleCase):
         self.assertNotIn("trend context", self.build("--since", "7d").read("README.md").decode("utf-8"))
 
     def test_a_failed_component_is_filed_not_fatal(self):
-        archive = self.build("--since", "7d", results={"doctor.py": (1, "", "doctor exploded\n")})
+        with mock.patch.object(self.bundle, "scan", side_effect=RuntimeError("scan exploded")):
+            archive = self.build("--since", "7d")
         names = archive.namelist()
-        self.assertIn("doctor-claude.error.txt", names)
-        self.assertNotIn("doctor-claude.json", names)
-        self.assertIn("doctor exploded", archive.read("doctor-claude.error.txt").decode("utf-8"))
+        self.assertIn("usage-7d.error.txt", names)
+        self.assertIn("scan exploded", archive.read("usage-7d.error.txt").decode("utf-8"))
         self.assertIn("Components that failed", archive.read("README.md").decode("utf-8"))
-
-    def test_a_not_current_installation_is_a_finding_not_a_failure(self):
-        """doctor exits 1 when an installation is not current and still prints its
-        report. Filing that as an error hid exactly the harnesses worth reading."""
-        report = json.dumps({"harness": "x", "installation_current": False})
-        archive = self.build("--since", "7d", results={"doctor.py": (1, report, "6 target(s) out of date\n")})
-        names = archive.namelist()
-        self.assertEqual(archive.read("doctor-claude.json").decode("utf-8"), report)
-        self.assertIn("exit 1", archive.read("doctor-claude.exit.txt").decode("utf-8"))
-        self.assertIn("out of date", archive.read("doctor-claude.exit.txt").decode("utf-8"))
-        self.assertNotIn("doctor-claude.error.txt", names)
-        self.assertNotIn("Components that failed", archive.read("README.md").decode("utf-8"))
 
     def test_environment_records_missing_clis_instead_of_failing(self):
         archive = self.build("--since", "7d", results={"claude": (127, "", "claude: not found on PATH")})
@@ -236,26 +221,11 @@ class TestFidelity(BundleCase):
         self.assertAlmostEqual(cost["minimum_usd"], recomputed["minimum_usd"])
         self.assertAlmostEqual(cost["minimum_usd"], 1000 * 0.0000001)
 
-    def test_an_unreadable_guard_log_still_yields_an_archive(self):
-        """dispatch_log.read() used to sys.exit on I/O trouble, which no Exception
-        handler sees: a guard-log path that is a directory produced no archive at
-        all. The scan now reports it, the bundle files it, and the rest is written."""
-        os.makedirs(dispatch_log.path())
-        archive = self.build("--since", "7d")
-        names = archive.namelist()
-        self.assertIn("usage-7d.json", names)
-        self.assertIn("guard-report.error.txt", names)
-        report = json.loads(archive.read("usage-7d.json"))
-        self.assertIn("error", report["guard"])
-        readme = archive.read("README.md").decode("utf-8")
-        self.assertIn("Components that failed", readme)
-        self.assertIn("guard-report", readme)
-
 
 class TestPrivacy(BundleCase):
     def test_no_prompt_text_reaches_the_archive(self):
-        """The bundle is for someone else's eyes. A brief, a transcript line, or a
-        logged prompt head must not survive into any member."""
+        """The bundle is for someone else's eyes. A brief or transcript line
+        must not survive into any member."""
         secret = "BUNDLE_SECRET_MARKER"
         projects = self.root / "projects" / "-p"
         projects.mkdir(parents=True)
@@ -266,16 +236,11 @@ class TestPrivacy(BundleCase):
                         "usage": {"input_tokens": 5, "cache_read_input_tokens": 0,
                                   "cache_creation_input_tokens": 0, "output_tokens": 1},
                         "content": [{"type": "tool_use", "name": "Agent",
-                                     "input": {"subagent_type": "leo-standard", "prompt": "do " + secret}}]}}) + "\n")
-        dispatch_log.append({"v": 2, "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "harness": "claude",
-                             "decision": "allow", "agent": "leo-standard", "prompt_text": secret})
+                                     "input": {"subagent_type": "Explore", "prompt": "do " + secret}}]}}) + "\n")
         with mock.patch.dict(self.bundle.usage_scan.SOURCES, {"claude": str(self.root / "projects")}):
             archive = self.build("--since", "7d")
         for name in archive.namelist():
             self.assertNotIn(secret.encode("utf-8"), archive.read(name), name)
-        # The scan still saw the dispatch: privacy came from what is emitted, not from scanning less.
-        report = json.loads(archive.read("usage-7d.json"))
-        self.assertEqual(report["routing"]["dispatches"], 1)
 
 
 if __name__ == "__main__":

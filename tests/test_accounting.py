@@ -1,9 +1,6 @@
-"""One accounting path: the usage scan and the dispatch report count and price a child alike.
+"""One accounting path: the usage scan counts and prices transcripts consistently.
 
-The rules live once, in scripts/accounting.py. The equality tests below feed
-the same transcript, or the same tokens, through each caller's own entry
-point, so a caller that stops using a shared rule, or reads its records
-differently, fails here rather than in two reports that quietly disagree.
+The rules live once, in scripts/accounting.py.
 """
 import json
 import os
@@ -17,9 +14,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import accounting  # noqa: E402
-import dispatch_log  # noqa: E402
 import pricing  # noqa: E402
-import session_models  # noqa: E402
 import usage_scan  # noqa: E402
 
 STAMP = "2026-10-01T10:00:00Z"
@@ -172,14 +167,12 @@ class SharedRules(unittest.TestCase):
         self.assertEqual(accounting.reference_range(unknown, {"input": 5, "output": 5})[2], 10)
 
 
-class HookPathStaysLight(unittest.TestCase):
-    def test_hook_path_modules_load_no_catalog_or_scanner(self):
-        """The dispatch guard loads session_models and dispatch_log, and every
-        hook that writes a row loads dispatch_log; sharing the rules must not
-        pull the price catalog, decimal arithmetic or the usage scanner in."""
+class AccountingImportsStayLight(unittest.TestCase):
+    def test_accounting_module_loads_no_catalog_or_scanner(self):
+        """Importing accounting.py directly stays lightweight until cost math runs."""
         probe = ("import sys; sys.path.insert(0, sys.argv[1]); "
-                 "import accounting, dispatch_guard, dispatch_log, session_models; "
-                 "print(sorted(m for m in ('decimal', 'pricing', 'routing_engine', 'settings_probe', 'usage_scan') if m in sys.modules))")
+                 "import accounting; "
+                 "print(sorted(m for m in ('decimal', 'pricing', 'settings_probe', 'usage_scan') if m in sys.modules))")
         done = subprocess.run([sys.executable, "-c", probe, str(ROOT / "scripts")], capture_output=True, text=True,
                               env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, timeout=30)
         self.assertEqual((done.returncode, done.stdout.strip()), (0, "[]"), done.stderr)

@@ -75,7 +75,7 @@ Run the bundled resolver from anywhere inside the target repo, passing the user'
 verbatim.
 
 `<plugin-root>` is an absolute path you resolve first: the directory holding
-`rules/preferences.md`, from `$LEOS_AGENT_ROOT`, `$CLAUDE_PLUGIN_ROOT`, `$PLUGIN_ROOT`,
+`scripts/ghreview.py`, from `$LEOS_AGENT_ROOT`, `$CLAUDE_PLUGIN_ROOT`, `$PLUGIN_ROOT`,
 or the nearest ancestor of this file that contains it. The variables are often unset in
 the Bash tool (the CLAUDE_PLUGIN_ROOT environment variable is not exported there), so the
 ancestor of this file is the usual answer. Substitute the resolved path in, a command

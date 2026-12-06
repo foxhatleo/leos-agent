@@ -1,0 +1,12 @@
+{
+  "name": "leos-agent",
+  "displayName": "Leo's Agent",
+  "version": "12.2026120600.0",
+  "description": "Portable PR review, single-thread review watching, session handoffs, and local usage diagnostics across coding harnesses.",
+  "author": {
+    "name": "Leo Liang"
+  },
+  "homepage": "https://github.com/foxhatleo/leos-agent",
+  "repository": "https://github.com/foxhatleo/leos-agent",
+  "license": "MIT"
+}

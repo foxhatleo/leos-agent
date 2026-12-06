@@ -168,19 +168,16 @@ is itself under review). Flag a violation only when the finding quotes the exact
 rule it breaks. Rules about style are `nit:`; rules about behaviour are ordinary
 findings.
 
-Lenses run as the read-only `leo-lens` profile, one level deep: they never
-delegate. Standard tier by default; cheap tier only for bounded factual checks
-with a clear answer, never blanket safety judgments. Every child is capped to
-its parent's known price. If nesting or model control is unavailable, run the
-lenses sequentially yourself and say so. If the guard refuses a lens, do that
-lens yourself rather than retrying it on a writable profile.
+Lenses run read-only, one level deep: they never delegate. When the harness's
+dispatch tool supports `model`, you may pick a cheaper model for routine
+bounded factual checks, never blanket safety judgments. If nesting is
+unavailable, run the lenses sequentially yourself and say so.
 
-On Claude, dispatch `leos-agent:leo-lens`, never `fork`, and set its tier with
-`model`: the cheap or standard model that
-`python3 "<plugin-root>/scripts/routing.py" render --harness claude` prints.
-On Codex, OpenCode and Cursor, `leo-lens` carries the standard tier; a
-cheap-tier lens there is `leo-cheap`, briefed with the same read-only rules.
-Without `leo-lens` (Hermes, Pi), the brief alone carries them.
+On Claude, dispatch `leos-agent:leo-lens`, never `fork`. On Antigravity,
+dispatch via `self` (the built-in `research` subagent has no shell or network)
+with the read-only rules from `reference/lenses.md`. On Codex, Cursor,
+OpenCode, Hermes, or Pi, pass the `reference/lenses.md` read-only rules in the
+lens brief (and `fork_turns="none"` on Codex).
 
 Collect every lens result before staging. On Claude, where the Agent tool
 offers `run_in_background`, pass `false`. Where it does not, fork mode is on:

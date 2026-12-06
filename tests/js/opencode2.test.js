@@ -1,18 +1,15 @@
-// OpenCode 2's plugin API as 2.0.26 runs it: setup(ctx) registers hooks that
-// each get one mutable event; a replaced `input` is what executes, and a throw
-// fails the call.
+// OpenCode 2's plugin API as 2.x runs it: setup(ctx) registers portable skills.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import plugin from '../../index.js';
 
 const root = resolve(import.meta.dirname, '../..');
 const sandbox = mkdtempSync(join(tmpdir(), 'leo opencode2 '));
-const storage = join(sandbox, 'local');
 Object.assign(process.env, {
-  LEOS_AGENT_PRICE_REFRESH: 'off', LEOS_AGENT_ROOT: root, LEOS_AGENT_LOCAL_PATH: storage, LEOS_AGENT_DISPATCH_GUARD: 'on',
+  LEOS_AGENT_ROOT: root,
   HOME: sandbox, CLAUDE_CONFIG_DIR: join(sandbox, 'claude'), CODEX_HOME: join(sandbox, 'codex'),
   HERMES_HOME: join(sandbox, 'hermes'), PI_CODING_AGENT_DIR: join(sandbox, 'pi'),
   OPENCODE_CONFIG_DIR: join(sandbox, 'opencode'), OPENCODE_CONFIG: join(sandbox, 'opencode.json'),
@@ -21,17 +18,8 @@ Object.assign(process.env, {
 delete process.env.LEOS_AGENT_HARNESS;
 test.after(() => rmSync(sandbox, { recursive: true, force: true }));
 
-const rows = () => {
-  const path = join(storage, 'dispatch.jsonl');
-  return existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : [];
-};
-
-const SOL = { providerID: 'openai', id: 'gpt-5.6-sol' };
-
-// A context shaped like the one OpenCode 2 passes to setup().
-const load = async (agents = [], existing = []) => {
+const load = async (existing = []) => {
   const hooks = {};
-  let listed = 0;
   const register = (domain) => async (name, callback) => {
     hooks[`${domain}.${name}`] = callback;
     return { dispose: async () => {} };
@@ -43,19 +31,12 @@ const load = async (agents = [], existing = []) => {
       callback({ get: (id) => skills.get(id), add: (skill) => { skills.set(skill.id, skill); } });
       return { dispose: async () => {} };
     } },
-    agent: { list: async () => { listed += 1; return { location: { directory: sandbox }, data: agents }; } },
     session: { hook: register('session') },
     tool: { hook: register('tool') },
-    event: { subscribe: () => { throw new Error('price refresh is off'); } },
   };
-  const cleanup = await plugin.setup(ctx);
-  return { hooks, cleanup, listed: () => listed, skills };
+  await plugin.setup(ctx);
+  return { hooks, skills };
 };
-
-const request = (sessionID, model = SOL) => ({
-  sessionID, model, agent: 'build', system: [{ type: 'text', text: 'You are an AI agent running in OpenCode.' }],
-  messages: [], options: {}, tools: {},
-});
 
 test('one default export serves both plugin APIs', () => {
   assert.equal(plugin.id, 'leos-agent');
@@ -63,57 +44,18 @@ test('one default export serves both plugin APIs', () => {
   assert.equal(typeof plugin.server, 'function');
 });
 
-test('the context hook adds the rendered policy once per request and caches across sessions', async () => {
-  const { hooks } = await load();
-  assert.equal(hooks['tool.execute.after'], undefined);
-  const first = request('s1');
-  await hooks['session.context'](first);
-  assert.equal(first.system.length, 2);
-  assert.match(first.system[1].text, /^# Cost-aware delegation/);
-  const secondSession = request('s2');
-  await hooks['session.context'](secondSession);
-  assert.equal(secondSession.system.length, 2);
-  assert.equal(secondSession.system[1].text, first.system[1].text);
-  // A system prompt that already carries it, as a loaded instructions file would.
-  const carried = request('s1');
-  carried.system.push({ type: 'text', text: `<!-- Managed by leos-agent. -->\n${first.system[1].text}\n` });
-  await hooks['session.context'](carried);
-  assert.equal(carried.system.length, 2);
-});
-
-test('a subagent over the parent runs on the parent model and is logged', async () => {
-  const { hooks } = await load([{ id: 'leo-cheap', name: 'leo-cheap', model: { providerID: 'openai', id: 'gpt-5.6-terra' } }]);
-  await hooks['session.context'](request('parent'));
-  const event = { tool: 'subagent', sessionID: 'parent', agent: 'build', messageID: 'm', id: 'call-1',
-    input: { agent: 'leo-cheap', description: 'd', prompt: 'Investigate' } };
-  await hooks['tool.execute.before'](event);
-  assert.deepEqual(event.input, { agent: 'leo-cheap', description: 'd', prompt: 'Investigate', model: 'openai/gpt-5.6-sol' });
-  const row = rows().at(-1);
-  assert.equal(row.harness, 'opencode');
-  assert.equal(row.decision, 'correct');
-  assert.equal(row.reason, 'over-ceiling');
-  assert.equal(row.call_id, 'call-1');
-  assert.equal(row.effective_model, 'openai/gpt-5.6-sol');
-});
-
-test('other tools pass untouched without listing agents', async () => {
-  const { hooks, listed } = await load();
-  const event = { tool: 'shell', sessionID: 'parent', id: 'c', input: { command: 'pwd' } };
-  await hooks['tool.execute.before'](event);
-  assert.deepEqual(event.input, { command: 'pwd' });
-  assert.equal(listed(), 0);
-});
-
-test('setup registers the skills and keeps one OpenCode already found under that id', async () => {
+test('setup registers portable skills and keeps one OpenCode already found under that id', async () => {
   const mine = { id: 'handoff', name: 'handoff', path: '/home/me/.config/opencode/skills/handoff/SKILL.md', content: 'mine' };
-  const { skills } = await load([], [mine]);
+  const { hooks, skills } = await load([mine]);
+  assert.deepEqual(hooks, {});
   assert.deepEqual([...skills.keys()].sort(),
-    ['doctor', 'handoff', 'handon', 'leo-install', 'review-pr', 'review-usage', 'tune-routing']);
+    ['handoff', 'handon', 'review-blacklist', 'review-pr', 'review-usage', 'watch-review']);
   assert.equal(skills.get('handoff'), mine);
-  const doctor = skills.get('doctor');
-  assert.equal(doctor.path, join(root, 'skills', 'doctor', 'SKILL.md'));
-  assert.equal(doctor.content.includes('<plugin-root>'), false);
-  assert.equal(doctor.content.includes(root), true);
-  assert.equal(skills.get('review-pr').autoinvoke, undefined);
-  assert.equal(skills.get('leo-install').autoinvoke, false);
+  const reviewPr = skills.get('review-pr');
+  assert.equal(reviewPr.path, join(root, 'skills', 'review-pr', 'SKILL.md'));
+  assert.equal(reviewPr.content.includes('<plugin-root>'), false);
+  assert.equal(reviewPr.content.includes(root), true);
+  assert.equal(reviewPr.autoinvoke, undefined);
+  assert.equal(skills.get('watch-review').autoinvoke, false);
+  assert.equal(skills.get('review-blacklist').autoinvoke, false);
 });

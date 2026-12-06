@@ -1,13 +1,9 @@
 """accounting: how observed tokens are counted and priced, in one place.
 
-The usage scan (usage_scan.py) and the dispatch report (session_models.py for a
-child's usage, dispatch_log.py for its reference cost) read the same Claude and
-Codex transcripts and price the same tokens. Both import these rules, so the
-two reports cannot disagree about one child.
+The usage scan (usage_scan.py) reads Claude and Codex transcripts directly and
+uses one set of message-counting and pricing rules.
 
-Import-free on purpose: session_models sits on the dispatch guard's path and
-dispatch_log on every hook that writes a row. Only the cost function loads the
-price catalog module, and only its callers, which already need it, call it.
+Import-free on purpose: only the cost function loads pricing and decimal.
 """
 
 TOKEN_KEYS = ("input", "cache_read", "cache_write", "output")

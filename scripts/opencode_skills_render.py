@@ -3,7 +3,7 @@ import re
 
 PROVENANCE = "leos-agent"
 PLUGIN_ROOT_TOKEN = "<plugin-root>"
-OPENCODE_SKILLS = ("doctor", "review-pr", "handoff", "handon", "tune-routing", "review-usage")
+OPENCODE_SKILLS = ("review-pr", "watch-review", "review-blacklist", "handoff", "handon", "review-usage")
 
 _FRONTMATTER_RE = re.compile(r"---\n(.*?)\n---\n?(.*)", re.DOTALL)
 _BLOCK_SCALAR_RE = re.compile(r"^([|>])([+-])?\d*$")
@@ -64,12 +64,10 @@ def field(frontmatter, name):
     return None
 
 
-def opencode_payload(src, root, rename_install=False):
-    """An OpenCode copy's content: the plugin root baked in, optionally renamed."""
+def opencode_payload(src, root):
+    """An OpenCode copy's content: the plugin root baked in."""
     text = src.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n")
     text = text.replace(PLUGIN_ROOT_TOKEN, str(root))
-    if rename_install:
-        text = re.sub(r"(?m)^name:\s*install\s*$", "name: leo-install", text, count=1)
     if text.startswith("---\n"):
         text = text.replace("---\n", f"---\n# Managed by {PROVENANCE}.\n", 1)
     else:

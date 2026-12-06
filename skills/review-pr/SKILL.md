@@ -7,7 +7,7 @@ argument-hint: "[pr-number]"
 # Review a GitHub pull request: leos-agent
 
 Resolve the plugin root to the absolute directory containing
-`rules/preferences.md`, from `LEOS_AGENT_ROOT`, `CLAUDE_PLUGIN_ROOT`,
+`scripts/ghreview.py`, from `LEOS_AGENT_ROOT`, `CLAUDE_PLUGIN_ROOT`,
 `PLUGIN_ROOT`, or the nearest ancestor of this skill containing that file.
 Pass the resolved path, never an unexpanded placeholder.
 
@@ -17,14 +17,14 @@ stop (`ghreview.py` and `watch_review.py watch` refuse it anyway).
 First follow `reference/watch.md`: every pass marks its PR watched and gets the
 round to show. That overrides the author blacklist below.
 
-Inside a watch (a `watch-review` monitor runs in this session), always
-dispatch a background **leo-reviewer**; never review in the main thread.
-Outside a watch, a brief read-only preflight may size the PR: a small change
-may be reviewed locally by following `reference/procedure.md`; otherwise
-delegate to **leo-reviewer** and wait for its result. Delegate with fresh
-context (Codex: `fork_turns="none"`), capped to the parent: standard tier,
-premium for a consequential PR (auth, security, data migration, money, or the
-user says so). Do not preload the procedure or diff here.
+Inside a watch (`watch-review` runs in this session), dispatch a fresh-context
+reviewer (`leo-reviewer` on Claude Code, `self` on Antigravity); never review
+in the main thread. Outside a watch, a brief read-only preflight may size the
+PR: a small change may be reviewed locally by following `reference/procedure.md`;
+otherwise delegate with fresh context (Codex: `fork_turns="none"`, passing a
+capable model when the host dispatch tool offers `model`, especially for a
+consequential PR: auth, security, data migration, money, or when the user says
+so). Do not preload the procedure or diff here.
 
 Brief: PR number, OWNER/REPO, repository directory, focus hints, absolute
 plugin root, `<plugin-root>/skills/review-pr/reference/procedure.md`, `round`

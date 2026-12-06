@@ -2216,3 +2216,130 @@ class TestFreshness(HostCase):
         self.assertFalse(any("/rules/" in " ".join(c) for c in self.github.calls))
         self.cli("config", "--freshness", "off")
         self.assertEqual(self.w.freshness_mode("o/r", "main", "."), "off")
+
+
+class TestWaitMode(HostCase):
+    def drive_wait(self, initial=False, max_events=1, interval=60, settle=120, times=None):
+        ticks = list(times) if times is not None else [1000.0 + i * interval for i in range(20)]
+        sleeps = []
+
+        def fake_time():
+            return ticks[0]
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            if len(ticks) > 1:
+                ticks.pop(0)
+            else:
+                raise AssertionError("wait loop ran past test clock")
+
+        args = types.SimpleNamespace(
+            directory=".", interval=interval, settle=settle, max_events=max_events, initial=initial
+        )
+        with mock.patch.object(self.w, "time", types.SimpleNamespace(time=fake_time, sleep=fake_sleep)):
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                rc = self.w.wait(args)
+        return rc, out.getvalue().splitlines(), err.getvalue().splitlines(), sleeps
+
+    def test_max_events_stops_extra_claims_and_persists_first_seen_for_next_wait(self):
+        self.github.add(1, H1)
+        self.github.add(2, H2)
+        rc1, out1, _, _ = self.drive_wait(initial=True, max_events=1, settle=120, times=[1000.0])
+        self.assertEqual(rc1, 0)
+        self.assertEqual([parse(l)["pr"] for l in out1], [1])
+        # PR #2 was NOT claimed yet (would otherwise lapse), and its first_seen was persisted.
+        entry = self.w.load_entry("o/r")
+        self.assertIn("1", entry["claims"])
+        self.assertNotIn("2", entry["claims"])
+        # Subsequent wait without --initial respects settle, then emits PR #2 once settled.
+        rc2, out2, _, sleeps2 = self.drive_wait(initial=False, max_events=1, settle=120, times=[1050.0, 1120.0])
+        self.assertEqual(rc2, 0)
+        self.assertEqual([parse(l)["pr"] for l in out2], [2])
+        self.assertEqual(len(sleeps2), 1)
+        # Main review-watcher state file remains pure (no wait-only keys).
+        main_state = self.w.state_mod.load(self.w.state_mod.state_file(self.w.STATE_NAME))
+        self.assertNotIn("first_seen", main_state.get("o/r") or {})
+        self.assertNotIn("failures", main_state)
+
+    def test_follow_due_and_reapprove_due_emit_and_respect_settle_across_wait_calls(self):
+        # Set up PR #1 with a strict approval ready for re-approve and PR #2 with a follow-up reply.
+        self.github.rules = [{"type": "pull_request", "parameters": {"dismiss_stale_reviews_on_push": True,
+                                                                     "require_last_push_approval": False}}]
+        self.github.add(1, H1)
+        self.manual_stage(1, H1, "ready-to-merge")
+        self.github.prs[1]["reviews"][1] = {"id": 1, "state": "APPROVED", "commit_id": H1,
+                                            "submitted_at": "2026-01-01T00:00:00Z"}
+        self.github.prs[1]["requested"] = False
+        self.github.push(1, H2)
+
+        self.github.add(2, H1)
+        self.manual_stage(2, H1, "neutral")
+        self.github.prs[2]["reviews"][1] = {"id": 1, "state": "COMMENTED", "commit_id": H1,
+                                            "submitted_at": "2026-01-01T00:00:00Z"}
+        self.github.prs[2]["requested"] = False
+        self.github.thread(2, "PRRT_99", latest="alice", latest_id=77)
+
+        # First wait (--initial, max_events=1) claims re-approve for PR #1 and persists PR #2's follow_key.
+        rc1, out1, _, _ = self.drive_wait(initial=True, max_events=1, settle=120, times=[1000.0])
+        self.assertEqual(rc1, 0)
+        ev1 = [parse(l) for l in out1]
+        self.assertEqual([(e["verb"], e["pr"], e["head"]) for e in ev1], [("re-approve", 1, H2)])
+        self.assertNotIn("2", self.w.load_entry("o/r").get("claims") or {})
+
+        # Second wait (no --initial) settles across ticks from persisted first_seen and emits PR #2 follow-up.
+        rc2, out2, _, sleeps2 = self.drive_wait(initial=False, max_events=1, settle=120, times=[1050.0, 1130.0])
+        self.assertEqual(rc2, 0)
+        ev2 = [parse(l) for l in out2]
+        self.assertEqual([(e["verb"], e["pr"], e["threads"]) for e in ev2], [("follow-up", 2, 1)])
+        self.assertEqual(len(sleeps2), 1)
+
+    def test_failure_dedup_backoff_and_silent_recovery_keyed_by_directory(self):
+        # Simulate gh auth/network failure inside identity() before repo is even known.
+        with mock.patch.object(self.w, "discover", side_effect=self.w.GhError("HTTP 401: Bad credentials")):
+            rc1, out1, _, _ = self.drive_wait(initial=False, times=[1000.0])
+        self.assertEqual(rc1, self.w.STATUS_EXIT)
+        self.assertTrue(any("HTTP 401" in l for l in out1), out1)
+
+        # Next invocation with same error suppresses stdout until recovery, backing off sleep;
+        # once healthy and PR arrives, recovery logs to stderr (never exits wait) and PR emits!
+        calls = {"n": 0}
+        real_discover = self.w.discover
+
+        def flaky_discover(cwd):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise self.w.GhError("HTTP 401: Bad credentials")
+            self.github.add(3, H1)
+            return real_discover(cwd)
+
+        with mock.patch.object(self.w, "discover", side_effect=flaky_discover):
+            rc2, out2, err2, sleeps2 = self.drive_wait(initial=True, interval=60, times=[1060.0, 1180.0, 1420.0])
+        self.assertEqual(rc2, 0)
+        self.assertEqual([parse(l)["pr"] for l in out2], [3])
+        self.assertEqual(len(out2), 1)  # no recovery line on stdout
+        self.assertTrue(any("recovered after 3 failed tick(s)" in l for l in err2), err2)
+        # Backoff grew past base 60s interval.
+        self.assertGreater(sleeps2[1], sleeps2[0])
+
+    def test_prune_cursor_persists_across_wait_calls(self):
+        self.github.add(1, H1)
+        self.w.record("o/r", 99, H1)
+        rc1, _, _, _ = self.drive_wait(initial=True, times=[1000.0])
+        self.assertEqual(rc1, 0)
+        calls_after_first = len(self.github.calls)
+        self.github.add(2, H2)
+        rc2, _, _, _ = self.drive_wait(initial=True, times=[1060.0])
+        self.assertEqual(rc2, 0)
+        # Second call within PRUNE_EVERY did not call pulls/99 again for pruning.
+        pr99_calls = [c for c in self.github.calls[calls_after_first:] if "pulls/99" in " ".join(c)]
+        self.assertEqual(pr99_calls, [])
+
+    def test_exhausted_head_exits_nonzero_with_status_line(self):
+        self.github.add(1, H1)
+        for t in range(self.w.ATTEMPTS):
+            tok = self.w.claim_review("o/r", 1, H1, float(t * 10))
+            self.w.start_claim("o/r", 1, tok, float(t * 10 + 1), H1)
+            self.w.release_claim("o/r", 1, tok, float(t * 10 + 2))
+        rc, out, _, _ = self.drive_wait(initial=True, times=[5000.0])
+        self.assertEqual(rc, self.w.STATUS_EXIT)
+        self.assertTrue(any("exhausted 3 attempts" in l for l in out), out)

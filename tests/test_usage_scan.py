@@ -105,29 +105,6 @@ class TestClaude(ScanCase):
         self.assertEqual(result["buckets"]["main"].cache_write, 5000)
         self.assertEqual(result["buckets"]["main"].requests, 1)
 
-    def test_dispatches_are_collected_before_the_dedupe(self):
-        """The tool_use block lives in its own record sharing the requestId of
-        the record carrying usage. Dedupe first and every dispatch is invisible
-        -- which is exactly the bug this scan shipped with for one commit."""
-        base = self.project()
-        self.write_jsonl(base / "sess.jsonl", [
-            assistant("req_1", usage=usage(10)),
-            assistant("req_1", content=[{
-                "type": "tool_use", "name": "Agent",
-                "input": {"subagent_type": "Explore", "prompt": "look"}}]),
-        ])
-        result = self.scan.scan_claude(self.since, str(self.root / "projects"))
-        self.assertEqual(len(result["dispatches"]), 1)
-        self.assertEqual(result["dispatches"][0]["agent"], "Explore")
-
-    def test_the_older_task_tool_name_still_counts(self):
-        base = self.project()
-        self.write_jsonl(base / "sess.jsonl", [assistant("r", content=[{
-            "type": "tool_use", "name": "Task",
-            "input": {"subagent_type": "leo-runner", "prompt": "x"}}])])
-        result = self.scan.scan_claude(self.since, str(self.root / "projects"))
-        self.assertEqual(len(result["dispatches"]), 1)
-
     def test_a_subagent_without_a_sidecar_does_not_raise(self):
         """Roughly 2% of subagent transcripts have no .meta.json. An unguarded
         lookup would take the whole report down over a routine absence."""
@@ -173,7 +150,6 @@ class TestClaude(ScanCase):
         self.write_jsonl(base / "sess.jsonl", [hostile])
         result = self.scan.scan_claude(self.since, str(self.root / "projects"))
         self.assertEqual(result["buckets"]["main"].requests, 1)
-        self.assertEqual(result["dispatches"], [])
 
     def test_an_absent_directory_is_no_data_not_an_error(self):
         self.assertIsNone(self.scan.scan_claude(self.since, str(self.root / "nope")))
@@ -228,29 +204,6 @@ class TestOpenCode(ScanCase):
 
 
 class TestReport(ScanCase):
-    def test_routing_compliance_separates_the_three_outcomes(self):
-        stats = self.scan.routing_compliance([
-            {"agent": "leo-runner", "model": None, "prompt_bytes": 10},
-            {"agent": "Explore", "model": None, "prompt_bytes": 40},
-            {"agent": "Explore", "model": "claude-opus-5", "prompt_bytes": 10},
-            {"agent": "general-purpose", "model": None, "prompt_bytes": 60},
-        ])
-        self.assertEqual(stats["tiers"]["model unspecified"], 2)
-        self.assertEqual(stats["tiers"]["leo-runner"], 1)
-        self.assertEqual(stats["tiers"]["explicit model"], 1)
-        self.assertEqual(stats["unspecified_share"], 0.5)
-
-    def test_namespaced_tiers_are_not_counted_as_inherited(self):
-        """The report must agree with the guard about what a tier is, or a
-        plugin install reads as 100% non-compliant while being fully compliant."""
-        stats = self.scan.routing_compliance([
-            {"agent": "leos-agent:leo-runner", "model": None, "prompt_bytes": 10},
-            {"agent": "leo-executor", "model": None, "prompt_bytes": 10},
-            {"agent": "Explore", "model": None, "prompt_bytes": 10},
-        ])
-        self.assertEqual(stats["tiers"]["model unspecified"], 1)
-        self.assertEqual(stats["unspecified_share"], round(1 / 3, 3))
-
     def test_an_empty_window_renders_without_dividing_by_zero(self):
         with mock.patch.dict(os.environ, {"LEOS_AGENT_LOCAL_PATH": str(self.root)}), \
                 mock.patch.dict(self.scan.SOURCES, {k: str(self.root / "absent") for k in self.scan.SOURCES}):
@@ -330,7 +283,6 @@ class TestAccountingRegressions(ScanCase):
                                             assistant("r", [block], usage=usage(10, 20, 30, 99))])
         data = self.scan.scan_claude(self.since, str(self.root / "projects"))
         self.assertEqual(data["buckets"]["main"].output, 99)
-        self.assertEqual(len(data["dispatches"]), 1)
         self.assertEqual(data["model_usage"]["claude-opus-5"]["main"]["requests"], 1)
 
     def test_unknown_timestamps_are_explicit_gaps(self):
@@ -499,22 +451,12 @@ class TestAccountingRegressions(ScanCase):
         result = self.scan.reference_cost("<synthetic>", empty, {"models": []})
         self.assertEqual((result["status"], result["unpriced_tokens"], result["minimum_usd"]), ("internal", 0, 0.0))
 
-    def test_an_unreadable_guard_log_is_a_reported_error_not_an_exit(self):
-        import dispatch_log
+    def test_antigravity_reports_unsupported_schema(self):
         with mock.patch.dict(os.environ, {"LEOS_AGENT_LOCAL_PATH": str(self.root)}):
-            os.makedirs(dispatch_log.path())
-            result = self.scan.scan_guard(0)
-        self.assertIn("error", result)
-        self.assertIn("dispatch.jsonl", result["error"])
-
-    def test_guard_window_and_harness_filter(self):
-        import dispatch_log
-        rows = [{"ts": "2026-01-01T00:00:00Z", "harness": "claude"},
-                {"ts": "2026-09-01T00:00:00Z", "harness": "codex"},
-                {"ts": "2026-09-01T00:00:00Z", "harness": "claude"}]
-        with mock.patch.object(dispatch_log, "read", return_value=rows), mock.patch.object(dispatch_log, "summarise", side_effect=lambda x: x):
-            result = self.scan.scan_guard(self.scan._iso_epoch("2026-08-01T00:00:00Z"), "claude")
-        self.assertEqual(result, [rows[-1]])
+            report = self.scan.collect(self.since, "antigravity")
+        ag = report["harnesses"]["antigravity"]
+        self.assertEqual(ag["status"], "unsupported")
+        self.assertIn("SQLite", ag["reason"])
 
 
 class TestTimestampsAndSources(ScanCase):
@@ -591,7 +533,6 @@ class TestAdvisorAndCompression(ScanCase):
         self.assertEqual((executor["input"], executor["output"]), (10, 50))
         self.assertEqual((adviser["input"], adviser["output"], adviser["requests"]), (800, 1600, 1))
         self.assertEqual(data["advisor_calls"], 1)
-        self.assertEqual(data["dispatches"], [], "an advisor consultation is not a dispatch")
 
     def test_a_configured_rtk_hook_is_reported_with_the_usage(self):
         claude = self.root / "home" / ".claude"

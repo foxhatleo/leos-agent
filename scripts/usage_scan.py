@@ -7,7 +7,6 @@ remain explicit gaps. No prompt text is emitted or executed.
 """
 import argparse
 import datetime
-import hashlib
 import collections
 import glob
 import json
@@ -26,10 +25,6 @@ TOKEN_KEYS = accounting.TOKEN_KEYS
 # as internal rather than as an unknown model with an unpriced subtotal.
 INTERNAL_MODELS = frozenset(("<synthetic>",))
 
-# Claude Code's dispatch tool is `Agent` in current builds and `Task` in older
-# transcripts. Both appear in one history, so both are counted.
-DISPATCH_TOOLS = ("Agent", "Task")
-
 def source_paths(env=None, home=None):
     """Where each harness keeps local history, under the installer's config
     directory overrides and defaults (HERMES_HOME, PI_CODING_AGENT_DIR, ...)."""
@@ -44,6 +39,7 @@ def source_paths(env=None, home=None):
     if opencode_db:
         opencode_db = os.path.expanduser(opencode_db)
     return {
+        "antigravity": config("antigravity"),
         "claude": os.path.join(config("claude"), "projects"),
         "codex": os.path.join(config("codex"), "sessions"),
         # OpenCode joins a relative OPENCODE_DB under its data directory and
@@ -198,12 +194,12 @@ def scan_claude(since, root=None):
     """~/.claude/projects/<slug>/*.jsonl plus <session>/subagents/**/agent-*.jsonl."""
     root = root or _source("claude")
     out = new_scan()
-    out.update({"dispatches": [], "agent_types": collections.Counter(),
+    out.update({"agent_types": collections.Counter(),
                 "compactions": 0, "precompact_tokens": 0})
     if not os.path.isdir(root):
         return None
 
-    seen, seen_1h, dispatch_seen, advisor_calls = {}, {}, set(), {}
+    seen, seen_1h, advisor_calls = {}, {}, {}
     for project in sorted(os.listdir(root)):
         base = os.path.join(root, project)
         if not os.path.isdir(base):
@@ -221,7 +217,7 @@ def scan_claude(since, root=None):
             except OSError:
                 continue
             before = len(seen)
-            _scan_claude_file(path, bucket, since, out, seen, seen_1h, dispatch_seen, advisor_calls)
+            _scan_claude_file(path, bucket, since, out, seen, seen_1h, advisor_calls)
             if bucket == "subagent" and len(seen) > before:
                 out["agent_types"][_agent_type(path)] += 1
     for key, (bucket, model, values, session) in seen.items():
@@ -232,7 +228,7 @@ def scan_claude(since, root=None):
     return finish(out)
 
 
-def _scan_claude_file(path, bucket, since, out, seen, seen_1h, dispatch_seen, advisor_calls):
+def _scan_claude_file(path, bucket, since, out, seen, seen_1h, advisor_calls):
     for index, rec in enumerate(records(path, out, include=("assistant", "compact_boundary"))):
         if rec.get("type") != "assistant" and rec.get("subtype") != "compact_boundary":
             continue
@@ -246,21 +242,6 @@ def _scan_claude_file(path, bucket, since, out, seen, seen_1h, dispatch_seen, ad
         if not isinstance(message, dict):
             continue
         key = accounting.claude_key(rec, message, (path, index))
-        content = message.get("content")
-        for block in content if isinstance(content, list) else []:
-            if not isinstance(block, dict) or block.get("type") != "tool_use" or block.get("name") not in DISPATCH_TOOLS:
-                continue
-            args = block.get("input")
-            if not isinstance(args, dict):
-                continue
-            block_id = block.get("id") or hashlib.sha256(json.dumps(block, sort_keys=True).encode()).hexdigest()
-            dispatch_key = (str(key), block_id)
-            if dispatch_key in dispatch_seen:
-                continue
-            dispatch_seen.add(dispatch_key)
-            prompt = args.get("prompt")
-            out["dispatches"].append({"agent": args.get("subagent_type") or "-", "model": args.get("model"),
-                                      "prompt_bytes": len(prompt.encode("utf-8", "replace")) if isinstance(prompt, str) else 0})
         values = accounting.claude_usage(message)
         if values is None:
             continue
@@ -520,50 +501,6 @@ def scan_ccusage(agent, since, which=None, run=None):
     return out
 
 
-def scan_guard(since=0, only=None):
-    """The guard's own record, and whether its blocks changed anything."""
-    try:
-        import dispatch_log
-        return dispatch_log.summarise([row for row in dispatch_log.read()
-                                       if (_iso_epoch(row.get("ts")) or 0) >= since
-                                       and (not only or row.get("harness") == only)])
-    except Exception as exc:
-        return {"error": "%s: %s" % (type(exc).__name__, exc)}
-
-
-def _is_tier(agent):
-    """Shared with the guard, so the report cannot disagree with enforcement
-    about what counts as a tier -- namespaced plugin types included."""
-    try:
-        import dispatch_log
-        return dispatch_log.is_tier(agent)
-    except Exception:
-        return False
-
-
-def routing_compliance(dispatches):
-    """Problem (c), quantified: how many dispatches named a tier, and how many
-    let the parent's model ride along."""
-    tiers = collections.Counter()
-    inherited_bytes = 0
-    for d in dispatches:
-        agent = d.get("agent") or "-"
-        if _is_tier(agent):
-            tiers[agent] += 1
-        elif d.get("model"):
-            tiers["explicit model"] += 1
-        else:
-            tiers["model unspecified"] += 1
-            inherited_bytes += d.get("prompt_bytes") or 0
-    total = sum(tiers.values())
-    return {
-        "dispatches": total,
-        "tiers": dict(tiers),
-        "unspecified_share": round(tiers["model unspecified"] / total, 3) if total else 0.0,
-        "unspecified_brief_bytes": inherited_bytes,
-    }
-
-
 def reference_cost(model, buckets, catalog, requests=None):
     import pricing
     from decimal import Decimal
@@ -639,7 +576,13 @@ def collect(since, only=None, catalog=None):
     import pricing
     # A caller that archives the catalog passes the one it loaded, so the
     # archive holds the exact rates that priced this report.
-    catalog = pricing.load() if catalog is None else catalog
+    if catalog is None:
+        if not pricing.refresh_disabled():
+            try:
+                pricing.refresh()
+            except Exception:
+                pass
+        catalog = pricing.load()
     report = {"since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since)), "harnesses": {},
               "pricing": {"source": catalog.get("source"), "fetched_at": catalog.get("fetched_at"),
                           "fetched_at_utc": _utc(catalog.get("fetched_at")),
@@ -657,7 +600,10 @@ def collect(since, only=None, catalog=None):
         else:
             data = scanner(since)
         if scanner is None and data is None:
-            reason = "Local usage schema not supported; installation status unknown."
+            if name == "antigravity":
+                reason = "Local usage schema not supported; Antigravity stores conversations in SQLite .db files."
+            else:
+                reason = "Local usage schema not supported; installation status unknown."
             if name in CCUSAGE_AGENTS:
                 reason += " ccusage, when on PATH, is read for it."
             report["harnesses"][name] = {"status": "unsupported", "reason": reason}
@@ -685,9 +631,6 @@ def collect(since, only=None, catalog=None):
             if compression:
                 data["output_compression"] = compression
         report["harnesses"][name] = data
-    claude = report["harnesses"].get("claude") or {}
-    report["routing"] = routing_compliance(claude.pop("dispatches", []))
-    report["guard"] = scan_guard(since, only)
     return report
 
 
@@ -721,18 +664,6 @@ def render(report):
             lines.append("  gaps: " + json.dumps(data["diagnostics"], sort_keys=True))
         if data.get("coverage"):
             lines.append("  coverage: " + data["coverage"])
-    routing = report["routing"]
-    lines += ["", "Claude dispatch requests: " + json.dumps(routing["tiers"], sort_keys=True),
-              "Unspecified model does not prove inheritance; native profiles and overrides may choose it."]
-    guard = report["guard"]
-    if guard.get("error"):
-        lines.append("Guard log unreadable: " + guard["error"])
-    else:
-        lines.append("Guard: %d retained records, %d blocked, %d confirmed executions in this window." %
-                     (guard.get("records", 0), guard.get("blocked", 0), guard.get("confirmed_executions", 0)))
-        lines.append("Rotated logs can omit older events; no records does not establish installation or hook failure.")
-        if guard.get("errors"):
-            lines.append("Guard errors: %d" % guard["errors"])
     return "\n".join(lines)
 
 

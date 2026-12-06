@@ -26,12 +26,11 @@ def skill(skill_id, src, text):
 
 def skills(root=ROOT):
     root = Path(root)
-    entries = [("leo-install", root / "skills" / "install" / "SKILL.md", True)]
-    entries += [(name, root / "skills" / name / "SKILL.md", False) for name in OPENCODE_SKILLS]
+    entries = [(name, root / "skills" / name / "SKILL.md") for name in OPENCODE_SKILLS]
     out = []
-    for skill_id, src, rename in entries:
+    for skill_id, src in entries:
         try:
-            out.append(skill(skill_id, src, opencode_payload(src, root, rename_install=rename)))
+            out.append(skill(skill_id, src, opencode_payload(src, root)))
         except (OSError, ValueError):
             continue
     return out

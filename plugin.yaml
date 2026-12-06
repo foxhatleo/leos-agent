@@ -3,15 +3,14 @@ api_version: 1
 name: leos-agent
 version: 12.2026120600.0
 description: >-
-  Adaptive delegation, cost-aware model routing, and deferred workflows across coding harnesses.
+  Portable PR review, single-thread review watching, session handoffs, and local usage diagnostics across coding harnesses.
 author: Leo Liang
 homepage: https://github.com/foxhatleo/leos-agent
 license: MIT
 tags:
-  - orchestrator
-  - subagents
-  - routing
+  - code-review
+  - workflow
+  - productivity
 # Lists of what register() registers; `hermes plugins validate` compares them.
 provides_tools: []
-provides_hooks:
-  - on_session_start
+provides_hooks: []

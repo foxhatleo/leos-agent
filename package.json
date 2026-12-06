@@ -1,7 +1,7 @@
 {
   "name": "leos-agent",
   "version": "12.2026120600.0",
-  "description": "Adaptive delegation, cost-aware model routing, and deferred workflows across coding harnesses.",
+  "description": "Portable PR review, single-thread review watching, session handoffs, and local usage diagnostics across coding harnesses.",
   "type": "module",
   "main": "index.js",
   "license": "MIT",
@@ -16,25 +16,21 @@
   "keywords": [
     "pi-package",
     "opencode",
-    "agent",
-    "orchestrator",
-    "subagents"
+    "code-review",
+    "workflow",
+    "skills"
   ],
   "pi": {
     "skills": [
       "./skills"
-    ],
-    "extensions": [
-      "./pi-extension.js"
     ]
   },
   "files": [
-    "agents/",
-    "hooks/",
+    ".antigravity-plugin/",
+    "agents-claude/",
     "index.js",
+    "legacy/",
     "payload/",
-    "pi-extension.js",
-    "rules/",
     "scripts/",
     "skills-claude/",
     "skills/",

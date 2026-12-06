@@ -1,0 +1,5 @@
+interface:
+  display_name: "Watch Review"
+  short_description: "Watch PRs and replies in one inbox thread"
+policy:
+  allow_implicit_invocation: false

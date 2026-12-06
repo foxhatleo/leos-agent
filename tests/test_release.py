@@ -58,17 +58,14 @@ class TestPackGuard(unittest.TestCase):
     def test_a_clean_tree_passes(self):
         publish_npm.check_inventory(sorted(publish_npm.required_files()))
 
-    def test_missing_native_profile_breaks_install_and_is_refused(self):
-        with self.assertRaisesRegex(publish_npm.ReleaseError, "agents/leo-standard.md"):
-            publish_npm.check_inventory(publish_npm.required_files() - {"agents/leo-standard.md"})
+    def test_missing_claude_agent_profile_is_refused(self):
+        with self.assertRaisesRegex(publish_npm.ReleaseError, "agents-claude/leo-reviewer.md"):
+            publish_npm.check_inventory(publish_npm.required_files() - {"agents-claude/leo-reviewer.md"})
 
     def test_a_pack_missing_a_script_the_adapters_run_is_refused(self):
-        # The Pi and OpenCode adapters start these, and every adapter fails
-        # open, so an install without one silently loses policy injection or
-        # the dispatch guard without an error anyone would see.
         inventory = set(publish_npm.pack_inventory())
-        for rel in ("scripts/emit_payload.py", "scripts/dispatch_guard.py", "scripts/dispatch_log.py",
-                    "scripts/harness_bridge.js", "scripts/opencode_skills.py"):
+        for rel in ("scripts/leo-install.py", "scripts/opencode_skills.py", "scripts/opencode_skills_render.py",
+                    "scripts/opencode_version.py", "scripts/watch_review.py"):
             with self.subTest(missing=rel):
                 with self.assertRaisesRegex(publish_npm.ReleaseError, rel):
                     publish_npm.check_inventory(inventory - {rel})
@@ -379,28 +376,16 @@ runpy.run_path(script, run_name="__main__")
 
 
 class TestTheRequiredSetCoversWhatAdaptersRun(unittest.TestCase):
-    # The calls index.js (OpenCode) and pi-extension.js (Pi) make, with the
-    # events they send. pricing.py refresh is left out: it is network-only.
+    # The calls index.js (OpenCode) and leo-install.py make, so required_files()
+    # always covers their runtime imports and skill files.
     CALLS = (
-        ("opencode", "emit_payload.py", [], {"hook_event_name": "SessionStart"}),
-        ("opencode", "dispatch_guard.py", ["--json"], {
-            "tool_name": "task", "session_id": "s-1", "call_id": "c-1", "parent_model": "example/parent",
-            "tool_input": {"subagent_type": "leo-cheap", "description": "d", "prompt": "run tests"},
-            "native_profiles": {"leo-cheap": {"model": "example/cheap"}},
-        }),
-        ("pi", "emit_payload.py", [], {"hook_event_name": "SessionStart"}),
-        ("pi", "dispatch_guard.py", ["--json"], {
-            "tool_name": "subagent", "toolCallId": "t-1", "parent_model": "example-parent",
-            "tool_input": {"agent": "leo-cheap", "task": "run tests"},
-        }),
-        ("claude", "session_models.py", [], {"hook_event_name": "PostModelSwitch", "session_id": "s-1", "model": "opus"}),
+        ("opencode", "opencode_skills.py", [], {}),
+        ("opencode", "leo-install.py", ["opencode", "--dry-run"], {}),
     )
 
     def test_every_file_an_adapter_call_touches_is_required(self):
         with tempfile.TemporaryDirectory(prefix="leo adapter closure ") as tmp:
             base = Path(tmp)
-            # The adapters pass the root only as the script's path; the scripts
-            # find it from there, as they do in a real install.
             env = {key: value for key, value in os.environ.items() if key not in ("LEOS_AGENT_ROOT", "PLUGIN_ROOT")}
             env.update({
                 "HOME": str(base / "home"), "LEOS_AGENT_LOCAL_PATH": str(base / "data"),
@@ -410,8 +395,10 @@ class TestTheRequiredSetCoversWhatAdaptersRun(unittest.TestCase):
                 "OPENCODE_CONFIG": str(base / "opencode" / "opencode.jsonc"),
                 "XDG_CONFIG_HOME": str(base / "xdg"), "LEOS_AGENT_PRICE_REFRESH": "off",
                 "PYTHONDONTWRITEBYTECODE": "1",
+                "PATH": without_opencode(os.environ.get("PATH", "")),
             })
             (base / "home").mkdir()
+            (base / "opencode").mkdir()
             touched = set()
             for number, (harness, script, args, event) in enumerate(self.CALLS):
                 log = base / f"touched-{number}.json"
@@ -422,11 +409,13 @@ class TestTheRequiredSetCoversWhatAdaptersRun(unittest.TestCase):
                 )
                 with self.subTest(harness=harness, script=script):
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertTrue(result.stdout.strip() or script == "session_models.py", result.stderr)
+                    self.assertTrue(result.stdout.strip(), result.stderr)
                 touched.update(json.loads(log.read_text(encoding="utf-8")))
-        # The hook really saw the run, not an empty set that would pass anything.
-        self.assertLessEqual({"scripts/emit_payload.py", "scripts/dispatch_guard.py", "scripts/dispatch_log.py",
-                              "scripts/session_models.py", "rules/preferences.md"}, touched)
+        self.assertLessEqual(
+            {"scripts/opencode_skills.py", "scripts/opencode_skills_render.py", "scripts/leo-install.py",
+             "scripts/opencode_version.py", "skills/review-pr/SKILL.md"},
+            touched,
+        )
         self.assertEqual(sorted(touched - publish_npm.required_files()), [])
 
 

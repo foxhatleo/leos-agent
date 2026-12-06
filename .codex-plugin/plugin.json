@@ -1,7 +1,7 @@
 {
   "name": "leos-agent",
   "version": "12.2026120600.0",
-  "description": "Adaptive delegation, cost-aware model routing, and deferred workflows across coding harnesses.",
+  "description": "Portable PR review, single-thread review watching, session handoffs, and local usage diagnostics across coding harnesses.",
   "author": {
     "name": "Leo Liang",
     "url": "https://github.com/foxhatleo"
@@ -10,16 +10,16 @@
   "repository": "https://github.com/foxhatleo/leos-agent",
   "license": "MIT",
   "keywords": [
-    "orchestrator",
-    "subagents",
-    "routing",
-    "preferences"
+    "code-review",
+    "pr-review",
+    "workflow",
+    "skills"
   ],
   "skills": "./skills/",
   "interface": {
     "displayName": "Leo's Agent",
-    "shortDescription": "Adaptive delegation and cost-aware routing",
-    "longDescription": "Keep small or dependent work local, delegate independent verifiable work to cheap, standard, or premium workers capped at the parent's reference price, and load detailed workflows on demand.",
+    "shortDescription": "PR review, review watcher, handoffs, usage",
+    "longDescription": "Portable GitHub PR review, single-thread review watching, cross-harness session handoffs, and local token and reference-cost diagnostics.",
     "developerName": "Leo Liang",
     "category": "Developer Tools",
     "capabilities": [
@@ -29,9 +29,8 @@
     ],
     "websiteURL": "https://github.com/foxhatleo/leos-agent",
     "defaultPrompt": [
-      "Install Leo's preferences into this harness.",
-      "Plan this change and delegate bounded work when worthwhile."
+      "Review pull request #123 in this repository.",
+      "Summarize recent local token usage and costs."
     ]
-  },
-  "hooks": "./hooks/hooks-codex.json"
+  }
 }

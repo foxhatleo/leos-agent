@@ -48,8 +48,7 @@ BACKFILL_TAG = "backfill"
 # What the runtime reads through path joins, which no reference scan can see.
 # Everything else an install needs is derived by required_files().
 DATA_FILES = (
-	"LICENSE", "package.json", "rules/preferences.md",
-	"payload/model-prices.json", "payload/legacy-copy-hashes.json",
+	"LICENSE", "package.json", "payload/model-prices.json",
 )
 
 # Hermes loads __init__.py from a checkout rather than from npm, so it is not in
@@ -59,9 +58,9 @@ SCAN_ONLY = ("__init__.py",)
 
 # How one runtime file names another. A path literal under a shipped directory;
 # a skill's own `reference/` file, named relative to the skill; a bare script
-# name, which harness_bridge.js and __init__.py both resolve under scripts/; a
-# Python import of a sibling module; a relative JavaScript import.
-PATH_REFERENCE = re.compile(r"(?<![\w.-])((?:agents|hooks|payload|rules|scripts|skills|skills-claude)/[\w./-]*\w)")
+# name, which index.js and __init__.py resolve under scripts/; a Python import
+# of a sibling module; a relative JavaScript import.
+PATH_REFERENCE = re.compile(r"(?<![\w.-])((?:agents-claude|legacy|payload|scripts|skills|skills-claude)/[\w./-]*\w)")
 SKILL_REFERENCE = re.compile(r"(?<![\w./-])(reference/[\w./-]*\w)")
 SCRIPT_NAME = re.compile(r"""['"]([\w-]+\.py)['"]""")
 PY_IMPORT = re.compile(r"(?m)^[ \t]*(?:from[ \t]+(\w+)[ \t]+import|import[ \t]+(\w+(?:[ \t]*,[ \t]*\w+)*))")
@@ -118,21 +117,20 @@ def entry_points(root=ROOT):
 	entries = {manifest["main"], *pi.get("extensions", [])}
 	for directory in pi.get("skills", []):
 		entries.update(p.relative_to(root).as_posix() for p in sorted((root / directory).glob("*/SKILL.md")))
-	entries.update(p.relative_to(root).as_posix() for p in sorted((root / "hooks").glob("*.json")))
 	return {posixpath.normpath(entry) for entry in entries}
 
 
 def required_files(root=ROOT):
 	"""Every file an npm install needs at runtime, derived from what loads it.
 
-	Starts from the package's entry points (package.json's main and Pi metadata,
-	the hook manifests) and follows each reference until nothing new turns up,
+	Starts from the package's entry points (package.json's main, Pi skills,
+	and the installer) and follows each reference until nothing new turns up,
 	so a script an adapter starts running cannot be left out of this list by
 	someone forgetting to add it here.
 	"""
 	required = set(DATA_FILES)
-	required.update(p.relative_to(root).as_posix() for p in sorted((root / "agents").glob("*.md")))
-	pending = sorted(entry_points(root)) + [rel for rel in SCAN_ONLY if (root / rel).is_file()]
+	required.update(p.relative_to(root).as_posix() for p in sorted((root / "agents-claude").glob("*.md")))
+	pending = sorted(entry_points(root)) + ["scripts/leo-install.py"] + [rel for rel in SCAN_ONLY if (root / rel).is_file()]
 	seen = set()
 	while pending:
 		rel = pending.pop()

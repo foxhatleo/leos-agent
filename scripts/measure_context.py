@@ -8,7 +8,6 @@ regressions remain visible without a tokenizer or network access.
 """
 
 import argparse
-import importlib.util
 import json
 import re
 import sys
@@ -19,16 +18,12 @@ ROOT = Path(__file__).resolve().parent.parent
 # Deliberately tight ceilings. Raise one only with a concrete reason and record
 # the before/after output in the change that raises it.
 LIMITS = {
-	"global_policy_bytes": 700,
-	# Default policy body, with native Cursor loading accounted separately.
-	"rendered_policy_bytes": 700,
 	"codex_implicit_skill_metadata_bytes": 600,
-	"codex_discoverable_skill_metadata_bytes": 2_000,
+	"codex_discoverable_skill_metadata_bytes": 2_200,
 	"claude_implicit_skill_metadata_bytes": 800,
-	"codex_agent_description_bytes": 550,
 	# The roster line Claude Code builds per agent: namespaced type, description,
 	# and its "(Tools: ...)" list.
-	"claude_agent_description_bytes": 800,
+	"claude_agent_description_bytes": 450,
 	# Command descriptions are listed alongside skills in Claude Code and Cursor,
 	# so they are always-loaded context on the same terms as skill metadata.
 	"command_description_bytes": 0,
@@ -51,22 +46,17 @@ LIMITS = {
 	"review_cross_model_bytes": 4_200,
 	# Claude-only skill bodies, one budget each; a new skill there needs one.
 	"attach_pr_body_bytes": 11_200,
-	"watch_review_body_bytes": 10_200,
-	"review_blacklist_body_bytes": 1_300,
-	# Portable skill bodies and their references, each limited to its current size plus about 15%.
-	"doctor_skill_body_bytes": 4_450,
+	# Portable skill bodies and their references, each limited to its current size plus margin.
 	"handoff_skill_body_bytes": 4_800,
 	"handon_skill_body_bytes": 3_400,
-	"install_skill_body_bytes": 4_750,
+	"review_blacklist_skill_body_bytes": 1_300,
 	"review_usage_skill_body_bytes": 4_000,
 	"review_usage_sources_reference_bytes": 5_100,
-	"tune_routing_advisor_reference_bytes": 5_750,
-	"tune_routing_harnesses_reference_bytes": 3_200,
-	"tune_routing_skill_body_bytes": 3_950,
+	"watch_review_skill_body_bytes": 10_200,
 }
 
 # Portable skills whose bodies load when the skill is invoked.
-PORTABLE_BODY_SKILLS = ("doctor", "install", "handoff", "handon", "review-usage", "tune-routing")
+PORTABLE_BODY_SKILLS = ("handoff", "handon", "review-blacklist", "review-usage", "watch-review")
 # Every skills/*/reference/*.md file needs an entry here and a ceiling above.
 REFERENCE_FILES = {
 	"review_procedure_bytes": "skills/review-pr/reference/procedure.md",
@@ -78,8 +68,6 @@ REFERENCE_FILES = {
 	"review_lenses_bytes": "skills/review-pr/reference/lenses.md",
 	"review_execution_bytes": "skills/review-pr/reference/execution.md",
 	"review_cross_model_bytes": "skills/review-pr/reference/cross-model.md",
-	"tune_routing_advisor_reference_bytes": "skills/tune-routing/reference/advisor.md",
-	"tune_routing_harnesses_reference_bytes": "skills/tune-routing/reference/harnesses.md",
 	"review_usage_sources_reference_bytes": "skills/review-usage/reference/sources.md",
 }
 
@@ -122,14 +110,6 @@ def claude_implicit(_path, fm):
 	return re.search(r"(?m)^disable-model-invocation:\s*true\s*$", fm) is None
 
 
-def agent_description(path):
-	text = path.read_text(encoding="utf-8")
-	match = re.search(r'(?m)^description\s*=\s*"(.*)"\s*$', text)
-	if not match:
-		raise ValueError(f"{path.relative_to(ROOT)} has no one-line description")
-	return match.group(1)
-
-
 def claude_agent_listing(path, plugin):
 	"""One agent's entry in Claude Code's Agent-tool roster, approximately as it
 	renders it: `<plugin>:<name>: <description> (Tools: <tools>)`. The tool list
@@ -152,22 +132,8 @@ def body_bytes(path):
 	return byte_len(frontmatter(path)[1].strip() if text.startswith("---\n") else text.strip())
 
 
-def rendered_policy():
-	"""Default rendered bodies; Cursor instead loads the native rule body.
-	Harness wrappers and listing formats are outside this byte measurement.
-	"""
-	spec = importlib.util.spec_from_file_location("leo_install_measure", ROOT / "scripts" / "leo-install.py")
-	installer = importlib.util.module_from_spec(spec)
-	spec.loader.exec_module(installer)
-	sizes = {h: byte_len(installer.payload_body(ROOT, h, {})) for h in installer.HARNESSES}
-	_, raw = frontmatter(ROOT / "rules/preferences.md")
-	sizes["cursor"] = byte_len(raw.strip())  # Cursor reads the native rule directly
-	return sizes
-
-
 def plugin_name():
-	"""The plugin's name: plugin.json, else package.json (the npm file set ships no
-	.claude-plugin), else "leos-agent"."""
+	"""The plugin's name: plugin.json, else package.json, else 'leos-agent'."""
 	for rel in (".claude-plugin/plugin.json", "package.json"):
 		try:
 			name = json.loads((ROOT / rel).read_text(encoding="utf-8")).get("name")
@@ -181,16 +147,11 @@ def plugin_name():
 def measurements():
 	portable = sorted((ROOT / "skills").glob("*/SKILL.md"))
 	claude_only = sorted((ROOT / "skills-claude").glob("*/SKILL.md"))
-	policy_fm, policy_body = frontmatter(ROOT / "rules" / "preferences.md")
-	del policy_fm
 	review_fm, review_body = frontmatter(ROOT / "skills" / "review-pr" / "SKILL.md")
 	del review_fm
-	agent_paths = sorted((ROOT / "payload" / "codex-agents").glob("*.toml"))
-	# Claude Code lists every plugin agent in the parent's always-loaded agent
-	# roster, so each entry is part of the static footprint too.
 	plugin = plugin_name()
 	claude_agent_bytes = sum(byte_len(claude_agent_listing(path, plugin))
-		for path in sorted((ROOT / "agents").glob("*.md")))
+		for path in sorted((ROOT / "agents-claude").glob("*.md")))
 	command_paths = sorted((ROOT / "commands").glob("*.md")) + sorted((ROOT / "commands-claude").glob("*.md"))
 	command_bytes = 0
 	for path in command_paths:
@@ -201,12 +162,9 @@ def measurements():
 		for name in PORTABLE_BODY_SKILLS}
 	reference_bytes = {key: body_bytes(ROOT / rel) for key, rel in REFERENCE_FILES.items()}
 	return {
-		"global_policy_bytes": byte_len(policy_body.strip()),
-		"rendered_policy_bytes": max(rendered_policy().values()),
 		"codex_implicit_skill_metadata_bytes": skill_metadata_bytes(portable, codex_implicit),
 		"codex_discoverable_skill_metadata_bytes": skill_metadata_bytes(portable, lambda *_: True),
 		"claude_implicit_skill_metadata_bytes": skill_metadata_bytes(portable + claude_only, claude_implicit),
-		"codex_agent_description_bytes": sum(byte_len(agent_description(path)) for path in agent_paths),
 		"claude_agent_description_bytes": claude_agent_bytes,
 		"command_description_bytes": command_bytes,
 		"review_dispatch_bytes": byte_len(review_body.strip()),
@@ -227,8 +185,6 @@ def main(argv=None):
 	args = build_parser().parse_args(argv)
 
 	values = measurements()
-	# A measurement without a ceiling (a new Claude-only skill) fails --check
-	# rather than going unbudgeted.
 	unbudgeted = sorted(set(values) - set(LIMITS))
 	if args.json:
 		print(json.dumps({"measurements": values, "limits": LIMITS}, indent=2, sort_keys=True))
@@ -237,9 +193,6 @@ def main(argv=None):
 		for name, value in values.items():
 			limit = f"{LIMITS[name]:5}" if name in LIMITS else " none"
 			print(f"  {name:38} {value:5}  limit {limit}")
-		print("  default policy body by harness (Cursor uses its native rule):")
-		for harness, value in sorted(rendered_policy().items()):
-			print(f"    {harness:38} {value:5}")
 		print("Codex implicit-invocation policy does not establish hidden metadata: both eligible and all discoverable names/descriptions are counted.")
 		print("Excludes harness wrappers, file-path metadata, conversation, tools, cache effects, and child work; these are component budgets, not total injected tokens.")
 

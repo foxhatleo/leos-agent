@@ -13,7 +13,7 @@ Handoffs live at `${LEOS_AGENT_LOCAL_PATH:-$HOME/.leos-agent-local}/handoffs/<na
 Resolve names with the helper rather than globbing or guessing a path.
 
 `<plugin-root>`, where a step below uses it, is the directory holding
-`rules/preferences.md`, from `$LEOS_AGENT_ROOT`, `$CLAUDE_PLUGIN_ROOT`,
+`scripts/ghreview.py`, from `$LEOS_AGENT_ROOT`, `$CLAUDE_PLUGIN_ROOT`,
 `$PLUGIN_ROOT`, or the nearest ancestor of this file that contains it. Use the nearest verified ancestor when environment variables are absent.
 
 ## Steps

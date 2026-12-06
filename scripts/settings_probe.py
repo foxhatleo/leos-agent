@@ -41,7 +41,8 @@ def config_dir(harness, env=None, home=None):
     env = os.environ if env is None else env
     home = home or os.path.expanduser("~")
     xdg = env.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
-    defaults = {"claude": os.path.join(home, ".claude"), "codex": os.path.join(home, ".codex"),
+    defaults = {"antigravity": os.path.join(home, ".gemini", "antigravity"),
+                "claude": os.path.join(home, ".claude"), "codex": os.path.join(home, ".codex"),
                 "cursor": os.path.join(home, ".cursor"), "hermes": os.path.join(home, ".hermes"),
                 "pi": os.path.join(home, ".pi", "agent"), "opencode": os.path.join(xdg, "opencode")}
     variables = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME", "hermes": "HERMES_HOME",
