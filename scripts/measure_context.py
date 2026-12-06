@@ -19,9 +19,9 @@ ROOT = Path(__file__).resolve().parent.parent
 # Deliberately tight ceilings. Raise one only with a concrete reason and record
 # the before/after output in the change that raises it.
 LIMITS = {
-	"global_policy_bytes": 2_600,
+	"global_policy_bytes": 700,
 	# Default policy body, with native Cursor loading accounted separately.
-	"rendered_policy_bytes": 2_600,
+	"rendered_policy_bytes": 700,
 	"codex_implicit_skill_metadata_bytes": 600,
 	"codex_discoverable_skill_metadata_bytes": 2_000,
 	"claude_implicit_skill_metadata_bytes": 800,
@@ -34,14 +34,14 @@ LIMITS = {
 	"command_description_bytes": 0,
 	"review_dispatch_bytes": 1_800,
 	# Deferred, but every review reads it: the reviewer worker's brief names it.
-	"review_procedure_bytes": 20_000,
+	"review_procedure_bytes": 12_000,
 	# Deferred and conditional: read only before staging a blocking finding, and
 	# only when the repository has recorded review learnings.
 	"review_validation_bytes": 2_600,
 	"review_learnings_bytes": 2_200,
 	# Claude-only skill bodies, one budget each; a new skill there needs one.
-	"attach_pr_body_bytes": 11_200,
-	"watch_review_body_bytes": 9_600,
+	"attach_pr_body_bytes": 6_000,
+	"watch_review_body_bytes": 6_000,
 }
 
 
@@ -54,8 +54,11 @@ def frontmatter(path):
 
 
 def field(text, name):
-	match = re.search(rf"(?m)^{re.escape(name)}:\s*(.+?)\s*$", text)
-	return match.group(1).strip() if match else ""
+	scripts_dir = str(ROOT / "scripts")
+	if scripts_dir not in sys.path:
+		sys.path.insert(0, scripts_dir)
+	import opencode_skills_render
+	return opencode_skills_render.field(text, name) or ""
 
 
 def byte_len(text):

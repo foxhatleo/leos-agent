@@ -17,13 +17,12 @@ omitted.
 
 Run `gh pr view N -R OWNER/REPO --json number,title,body,url,headRefOid,baseRefOid,isDraft,changedFiles,additions,deletions`.
 Record **headRefOid** as SHA and **baseRefOid** as BASE. If the brief names a
-different head SHA, stop before any mutation and report both with
-`Result: blocked`.
+different head SHA, stop before any mutation and report both.
 
 With a watcher `--claim TOKEN` in the brief, renew about every 15 minutes:
 `python3 "<plugin-root>/scripts/watch_review.py" renew -C <repo-dir> N --claim TOKEN`.
 Never record or release it (parent owns that). If renew refuses, stop with no
-further mutations and report `Result: blocked`.
+further mutations and report the block.
 
 CI is informational only; never investigate checks or let CI move the verdict.
 Optionally run `gh pr checks N -R OWNER/REPO` once for a single informational line.
@@ -72,8 +71,8 @@ suffixes, and lockfile bumps without new package origins or missing patches);
 summarize those and review generation inputs. Read every changed non-generated
 file's patch and needed surrounding code (`show`), including `read_with_show`
 files. If `show` refuses an oversized file or `map` reports `unlisted` files,
-coverage stays incomplete: report it as the user's decision (watcher runs return
-`Result: blocked`).
+coverage stays incomplete: report it as the user's decision (watcher runs should
+park with `block`).
 
 Read repo rules at BASE once via `repo-rules` (`CLAUDE.md`, `AGENTS.md`,
 `REVIEW.md`, `CONTRIBUTING.md`); quote the exact broken rule if flagging a
@@ -177,6 +176,4 @@ Give each PR/review its own `## owner/repo#N — <title>` section:
   cost, and disclosure that the diff was sent.
 - Absolute path to `stage-result.json`.
 - Last: `CI (informational): <state>`.
-
-End with: `Result: done|partial|blocked|escalate` (`partial` if coverage
-incomplete) and `Verified: <checks actually run>`.
+- Report incomplete coverage or unresolved checks explicitly.

@@ -463,71 +463,58 @@ class PriceFreshness(unittest.TestCase):
             self.assertEqual(doctor.price_freshness(catalog)["catalog"], "local refresh cache")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class Statusline(DoctorCase):
-    def script(self, exists=True):
-        path = self.root / "plugin" / "scripts" / "statusline.py"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("")
-        if not exists:
-            path.unlink()
-        return path
-
-    def launcher(self, fallback, config=None, marked=True):
-        path = self.root / "local" / "bin" / "statusline"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        header = "# Managed by leos-agent: test launcher" if marked else "# mine"
-        path.write_text(f"#!/usr/bin/env python3\n{header}\nFALLBACK = {json.dumps(str(fallback))}\n"
-                        f"CONFIG = {json.dumps(str(config or self.claude))}\n")
-        self.settings({"statusLine": {"type": "command", "command": f"python3 '{path}'"}})
-        return path
-
-    def test_it_is_off_until_installed(self):
+    def test_it_is_off_when_absent_and_handles_empty_command(self):
         report = doctor.diagnose("claude")["statusline"]
         self.assertFalse(report["installed"])
-        self.assertIn("--statusline", report["status"])
+        self.assertIn("removed", report["status"])
 
-    def test_a_direct_script_line_is_recognised_and_a_missing_script_is_an_issue(self):
-        for exists in (True, False):
-            with self.subTest(exists=exists):
-                path = self.script(exists)
-                self.settings({"statusLine": {"type": "command", "command": f"python3 '{path}'"}})
-                result = doctor.diagnose("claude")
-                self.assertTrue(result["statusline"]["installed"])
-                self.assertEqual(result["statusline"]["script_exists"], exists)
-                self.assertEqual(any("statusline.py" in issue for issue in result["issues"]), not exists)
-
-    def test_a_launcher_that_resolves_is_healthy_and_one_that_cannot_is_an_issue(self):
-        plugin = self.script().parent.parent
-        self.launcher(plugin)
-        healthy = doctor.diagnose("claude")
-        self.assertEqual((healthy["statusline"]["resolves"], healthy["statusline"]["status"]), (True, "installed"))
-        self.assertEqual(healthy["statusline"]["plugin_root"], str(plugin))
-        self.assertFalse(any("launcher" in issue for issue in healthy["issues"]))
-        self.launcher(self.root / "gone")
-        broken = doctor.diagnose("claude")
-        self.assertFalse(broken["statusline"]["resolves"])
-        self.assertTrue(any("launcher finds no" in issue for issue in broken["issues"]))
-
-    def test_the_launcher_is_read_never_run(self):
-        marker = self.root / "ran"
-        path = self.launcher(self.root / "gone")
-        path.write_text(path.read_text() + f"open({str(marker)!r}, 'w').close()\n")
-        doctor.diagnose("claude")
-        self.assertFalse(marker.exists())
-
-    def test_a_launcher_that_is_not_leos_agents_is_an_issue(self):
-        self.launcher(self.script().parent.parent, marked=False)
+        self.settings({"statusLine": {"type": "command", "command": ""}})
         result = doctor.diagnose("claude")
-        self.assertIs(result["statusline"]["resolves"], False)
-        self.assertTrue(any("not leos-agent's" in issue for issue in result["issues"]))
+        self.assertFalse(result["statusline"]["installed"])
+        self.assertEqual(result["issues"], [])
+
+    def test_a_legacy_line_warns_without_importing_a_removed_shim(self):
+        path = self.root / "local" / "bin" / "statusline"
+        self.settings({"statusLine": {"type": "command", "command": f"python3 '{path}'"}})
+        result = doctor.diagnose("claude")
+        self.assertTrue(result["statusline"]["installed"])
+        self.assertIn("legacy", result["statusline"]["status"])
+        self.assertTrue(any("leo-install.py claude" in issue for issue in result["issues"]))
 
     def test_another_tools_line_is_left_alone_and_not_echoed(self):
         self.settings({"statusLine": {"type": "command", "command": "sh -c 'echo sk-secret-value'"}})
         result = doctor.diagnose("claude")
         self.assertFalse(result["statusline"]["installed"])
         self.assertNotIn("sk-secret", json.dumps(result["statusline"]))
-        self.assertFalse(any("statusline" in issue for issue in result["issues"]))
+        self.assertFalse(any("statusLine" in issue for issue in result["issues"]))
+
+
+class HermesDelegation(DoctorCase):
+    CATALOG = {"schema": 1, "source": "test", "fetched_at": None, "models": [
+        {"id": "x/cheap", "pricing": {"prompt": "0.000001", "completion": "0.000005"}},
+        {"id": "x/expensive", "pricing": {"prompt": "0.000010", "completion": "0.000050"}},
+    ]}
+
+    def test_hermes_config_flags_delegation_model_pricier_than_main(self):
+        hermes = self.root / "hermes"
+        hermes.mkdir()
+        (hermes / "config.yaml").write_text("model:\n  default: x/cheap\ndelegation:\n  model: x/expensive\n")
+        issues = []
+        with patch.dict(os.environ, {"HERMES_HOME": str(hermes)}):
+            res = doctor.hermes_delegation(issues, self.CATALOG)
+        self.assertEqual(res["main_model"], "x/cheap")
+        self.assertEqual(res["delegation_model"], "x/expensive")
+        self.assertEqual(res["price_check"], "over-ceiling")
+        self.assertTrue(any("delegation.model" in issue for issue in issues))
+
+        (hermes / "config.yaml").write_text("model: x/expensive\ndelegation:\n  model: 'x/cheap'\n")
+        issues = []
+        with patch.dict(os.environ, {"HERMES_HOME": str(hermes)}):
+            res = doctor.hermes_delegation(issues, self.CATALOG)
+        self.assertEqual(res["price_check"], "allowed")
+        self.assertEqual(issues, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

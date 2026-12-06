@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-WORKERS = {"leo-cheap": "haiku", "leo-standard": "sonnet", "leo-premium": "opus", "leo-parent": "inherit"}
+WORKERS = {"leo-cheap": "haiku", "leo-standard": "sonnet", "leo-premium": "opus"}
 
 # Plugin-agent frontmatter Claude Code reads (plugins reference, "Frontmatter
 # fields in plugin agents"). It ignores any other key without an error, so a
@@ -120,12 +120,11 @@ class TestRouting(unittest.TestCase):
         installer = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(installer)
         for name in installer.CODEX_AGENTS:
-            for harness in ("cursor", "opencode"):
+            for harness in ("opencode",):
                 with self.subTest(agent=name, harness=harness):
                     keys = set(frontmatter_keys(installer.native_agent(ROOT, name, harness, {})))
                     self.assertNotIn("maxTurns", keys)
-                    self.assertEqual(keys - (OPENCODE_AGENT_KEYS if harness == "opencode" else CURSOR_AGENT_KEYS),
-                                     set())
+                    self.assertEqual(keys - OPENCODE_AGENT_KEYS, set())
 
     def test_opencode_agents_carry_the_profile_turn_cap_as_steps(self):
         # OpenCode reads `steps` as a positive integer: past it the agent's
@@ -143,7 +142,6 @@ class TestRouting(unittest.TestCase):
                     self.assertEqual(fields.get("steps"), cap)
                     if cap is not None:
                         self.assertRegex(fields["steps"], r"^[1-9][0-9]*$")
-                    self.assertNotIn("steps", frontmatter_keys(installer.native_agent(ROOT, name, "cursor", config)))
         capped = [n for n in installer.CODEX_AGENTS
                   if "maxTurns" in frontmatter_keys((ROOT / "agents" / f"{n}.md").read_text(encoding="utf-8"))]
         self.assertTrue(set(WORKERS) <= set(capped))
@@ -160,25 +158,10 @@ class TestRouting(unittest.TestCase):
                 self.assertFalse((ROOT / "agents" / f"{alias.split(':')[-1]}.md").exists())
                 self.assertEqual(routing_engine.tier_for(alias), tier)
 
-    def test_escalation_contract_tokens_are_present_wherever_they_are_parsed_from(self):
-        # The guard parses the brief header and the observer parses the worker's
-        # closing line. The policy must teach the parent both tokens, and every
-        # worker body must ask for the closing line on every harness.
-        policy = (ROOT / "rules" / "preferences.md").read_text(encoding="utf-8")
-        self.assertIn("Escalation from <tier>:", policy)
-        self.assertIn("Result: escalate", policy)
-        for path in sorted((ROOT / "agents").glob("leo-*.md")):
-            with self.subTest(agent=path.stem):
-                self.assertIn("Result: done|partial|blocked|escalate", path.read_text(encoding="utf-8"))
-        self.assertIn("Result: done|partial|blocked|escalate",
-                      (ROOT / "skills" / "review-pr" / "reference" / "procedure.md").read_text(encoding="utf-8"))
-
     def test_clean_fork_flag_is_stated_everywhere_spawning_is_described(self):
-        # A harness flag, not prose: every file that tells the model to spawn has
-        # to name it, or one spawn path silently inherits the parent's history.
-        # Assert the token only — the sentence around it is free to be reworded.
+        # A harness flag, not prose: every Codex spawn guide that mandates
+        # clean-fork reviews must name it, or a spawn silently inherits parent history.
         sources = (
-            ROOT / "rules" / "preferences.md",
             ROOT / "skills" / "review-pr" / "SKILL.md",
             ROOT / "skills" / "review-pr" / "reference" / "procedure.md",
         )

@@ -40,7 +40,7 @@ code, callers included, to decide whether the claimed failure happens at SHA
 and whether this PR introduced or worsened it. Judge the claim as stated; do
 not hunt for new issues.
 
-Reply with this JSON object, then the `Result:` and `Verified:` lines:
+Reply with this JSON object and nothing else:
 
 ```json
 {"status":"done", "validations":[{"id":"F1","verdict":"CONFIRMED",

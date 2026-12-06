@@ -5,11 +5,12 @@ The payload itself lives in rules/preferences.md and is read live by each
 harness's plugin (a SessionStart hook, or Cursor's alwaysApply rule) at
 session start, so this tool no longer writes it into any global instruction
 file. What is left to install is per-harness and small: Codex's agent
-profiles (its plugins cannot ship custom agent definitions), Cursor's native
-user agents, and OpenCode's agents plus skill and reference copies with this
-machine's plugin root baked in. It also cleans up the <leos-agent> block an
-earlier version of this tool left in a harness's former global file, now that
-nothing writes there.
+profiles (its plugins cannot ship custom agent definitions), and OpenCode's
+agents plus skill and reference copies on OpenCode 1 with this machine's plugin
+root baked in. It also cleans up the <leos-agent> block an earlier version of
+this tool left in a harness's former global file, and retires obsolete copies
+from older releases (such as Cursor agents, leo-parent, and the old Claude
+statusline).
 
 Acts on exactly ONE harness per run -- the one named on the command line. A
 session running in Codex installs Codex and nothing else. The harness's config
@@ -23,7 +24,6 @@ hashes of earlier releases' copies, or this release's own copy. A header saying
 
 Usage:
     leo-install.py <harness> [--dry-run | --uninstall | --check | --rollback] [--force [PATH ...]]
-    leo-install.py claude --statusline [--force PATH]    (opt in to the cost status line launcher)
 
 Harnesses: claude, codex, cursor, hermes, pi, opencode
 """
@@ -47,6 +47,12 @@ HARNESSES = routing.HARNESSES
 # Rendering lives in payload.py so that the installer and the session-start
 # emitter share one implementation. Re-exported here because check.py,
 # measure_context.py and the tests all reach for these through this module.
+from opencode_skills_render import (  # noqa: E402,F401
+	OPENCODE_SKILLS,
+	PLUGIN_ROOT_TOKEN,
+	PROVENANCE,
+	opencode_payload,
+)
 from payload import (  # noqa: E402,F401
 	CLOSE_RE,
 	OPEN_RE,
@@ -59,34 +65,18 @@ from payload import (  # noqa: E402,F401
 	render_routing,
 )
 
-# Every copied payload file carries this string. Older releases decided
-# ownership by it alone; it now only tells an edited old copy (preserved) apart
-# from a file that never came from this plugin (a conflict).
-PROVENANCE = "leos-agent"
-
-# Skill and command text refers to scripts as <plugin-root>/scripts/… and the
-# model resolves the root once. OpenCode copies live apart from the scripts,
-# and OpenCode sets no resolution env var, so their copies are installed with
-# the token already replaced by this machine's absolute plugin root. Installing
-# alternately from a checkout and a cache re-bakes the root each time — last
-# install wins, and --check reports a stale root as out of date.
-PLUGIN_ROOT_TOKEN = "<plugin-root>"
-
-# OpenCode skills are copied to disk with the plugin root baked in (see
-# PLUGIN_ROOT_TOKEN). check.py asserts every file they name carries PROVENANCE.
-OPENCODE_SKILLS = ("doctor", "review-pr", "handoff", "handon", "tune-routing", "review-usage")
 OPENCODE_COMMANDS = ("review-pr", "handoff", "handon")
 OPENCODE2_SKILLS = "the plugin serves this skill on OpenCode 2; a kept copy overrides it"
 
 # Codex plugins cannot package custom agent definitions directly, so these are
 # copied into ~/.codex/agents. Keep this tuple authoritative: check.py and the
 # installer tests derive the expected payload from it.
-CODEX_AGENTS = ("leo-cheap", "leo-standard", "leo-premium", "leo-parent", "leo-reviewer", "leo-lens")
+CODEX_AGENTS = ("leo-cheap", "leo-standard", "leo-premium", "leo-reviewer", "leo-lens")
 
 # Profiles earlier releases installed and this one no longer ships. Their copies
 # are taken back on receipt or full-content evidence only, and their sources may
 # be gone from the plugin tree; anything else at those paths is preserved.
-RETIRED_AGENTS = ("leo-runner", "leo-executor")
+RETIRED_AGENTS = ("leo-runner", "leo-executor", "leo-parent")
 
 # The per-config-directory receipt. OpenCode's registration fields predate the
 # per-file hashes and keep their top-level keys.
@@ -94,7 +84,7 @@ RECEIPT = "leos-agent-paths.json"
 # Where releases before receipts kept the installation backup. Read for
 # rollback and as ownership evidence, then moved to the data directory.
 LEGACY_BACKUP = "leos-agent-install-backup.json"
-COPYING = ("codex", "cursor", "opencode")
+COPYING = ("codex", "opencode")
 # --check's exit status when nothing would change but a preserved (edited) copy
 # still serves an older payload. Distinct from 1 (out of date or failed) and
 # from argparse's 2.
@@ -547,7 +537,14 @@ def ownership(path, raw, receipt=None, expected=None, model=None):
 	changed. "legacy": an older release's copy (provenance, no header) changed
 	since. "foreign": nothing says leos-agent wrote it.
 	"""
-	text = raw.decode("utf-8")
+	try:
+		text = raw.decode("utf-8")
+	except UnicodeDecodeError:
+		if receipt is not None and receipt.recorded(path) == digest(raw):
+			return "ours"
+		if receipt is not None and receipt.recorded(path) is not None:
+			return "edited"
+		return "foreign"
 	if expected is not None and text == expected:
 		return "ours"
 	if receipt is not None and receipt.evidence(path, raw, text):
@@ -617,7 +614,10 @@ def install_file_copy(dest, payload, args, receipt=None, label=None, model=None)
 	current = ""
 	if existed:
 		raw = dest.read_bytes()
-		current = raw.decode("utf-8")
+		try:
+			current = raw.decode("utf-8")
+		except UnicodeDecodeError:
+			current = None
 		if current != payload:
 			state = ownership(dest, raw, receipt, model=model)
 			if state == "legacy" and not forced(args, dest, state):
@@ -628,6 +628,11 @@ def install_file_copy(dest, payload, args, receipt=None, label=None, model=None)
 					f"--force {dest} to replace it")
 	if receipt is not None:
 		receipt.record(dest, payload)
+	if current is None:
+		diff = unified(dest, "<binary>\n", payload) if args.dry_run else ""
+		if args.writes:
+			atomic_write(dest, payload, False)
+		return Result(label, "updated", diff=diff)
 	return write_if_changed(dest, payload, current, existed, False, args, label)
 
 
@@ -659,26 +664,6 @@ def remove_legacy_command(dest, args, label, receipt=None):
 	if args.writes:
 		remove_file(dest)
 	return Result(label, "removed", "native skill replaces duplicate command")
-
-
-def opencode_payload(src, root, rename_install=False):
-	"""An OpenCode copy's content: the plugin root baked in, optionally renamed.
-
-	OpenCode reads the copies out of ~/.config/opencode, far from the scripts
-	they invoke, and sets none of the resolution env vars — so the placeholder
-	is resolved here, at install time, where the root is known for certain.
-	The install skill is additionally renamed to match the leo-install/
-	directory it is copied into, keeping directory and frontmatter in
-	agreement whichever one OpenCode keys on.
-	"""
-	text = src.read_text(encoding="utf-8").replace(PLUGIN_ROOT_TOKEN, str(root))
-	if rename_install:
-		text = re.sub(r"(?m)^name:\s*install\s*$", "name: leo-install", text, count=1)
-	if text.startswith("---\n"):
-		text = text.replace("---\n", "---\n# Managed by leos-agent.\n", 1)
-	else:
-		text = "<!-- Managed by leos-agent. -->\n" + text
-	return text
 
 
 def display(path):
@@ -925,7 +910,7 @@ def edit_opencode_config(path, root, args, wanted, ours, created_keys, created_f
 		updated = update_array(updated, key, additions + list(restore.get(key, [])), remove,
 			strings_only=key not in PLUGIN_KEYS)
 		registration[key] = [v for v in additions if v in ours.get(key, []) or v not in values]
-		if not wanted and key in created:
+		if (not wanted or (key in PLUGIN_KEYS and not additions)) and key in created:
 			# Leave behind no key we invented, but never take one that still holds
 			# an entry the user put there.
 			updated = drop_empty_array(updated, key)
@@ -968,7 +953,7 @@ def manage_opencode_config(root, cfg, args, receipt):
 		moved, _ = edit_opencode_config(recorded, root, args, {}, ours, created_keys, created_file,
 			note=f"registration moved to {display(path)}", restore=displaced)
 		results.append(moved)
-		ours, created_keys, created_file = {}, set(), False
+		ours, created_keys, created_file = {key: [] for key in OPENCODE_KEYS}, set(), False
 		displaced = {key: [] for key in PLUGIN_KEYS}
 	spans = {}
 	if path.is_file():
@@ -1007,97 +992,63 @@ def manage_opencode_config(root, cfg, args, receipt):
 	return results
 
 
-SHIM_MARKER = "Managed by leos-agent"
-
-
-def shim_path():
-	"""The launcher's home, in the data directory (beside the install backups)."""
+def _data_dir():
 	import state
 	root = Path(state._data_root()).expanduser()
 	if not root.is_absolute():
 		raise ConfigError(f"LEOS_AGENT_LOCAL_PATH={str(root)!r} is not an absolute path; set it to one, or unset it")
-	return root / "bin" / "statusline"
+	return root
 
 
-def shim_text(root, cfg):
-	"""scripts/statusline_shim.py with the root it is installed from and the Claude
-	config directory baked in. The status line itself is found at run time."""
-	text = (root / "scripts" / "statusline_shim.py").read_text(encoding="utf-8")
-	for name, value in (("FALLBACK", str(root)), ("CONFIG", str(cfg))):
-		line = f'{name} = ""\n'
-		if text.count(line) != 1:
-			raise ValueError(f"{display(root / 'scripts' / 'statusline_shim.py')} lost its {name} placeholder")
-		text = text.replace(line, f"{name} = {json.dumps(value)}\n")
-	return text
+def shim_path():
+	"""The launcher's home, in the data directory (beside the install backups)."""
+	return _data_dir() / "bin" / "statusline"
 
 
-def statusline_value(shim):
-	"""The statusLine setting: the stable launcher, not a versioned plugin path."""
-	return {"type": "command", "command": "python3 " + shlex.quote(str(shim))}
-
-
-def names_path(args, path):
-	"""Whether --force names `path` explicitly. A bare --force never covers a statusLine."""
-	force = getattr(args, "force", None)
-	if not force or force is True:
+def _in_dir(path, directory):
+	try:
+		resolved = Path(path).expanduser().resolve()
+		base = directory.resolve()
+		return resolved == base or base in resolved.parents
+	except (OSError, ValueError):
 		return False
-	target = os.path.realpath(path)
-	return any(os.path.realpath(os.path.abspath(os.path.expanduser(named))) == target for named in force)
 
 
-def manage_shim(shim, text, record, args):
-	"""Write, keep or take back the launcher file. Returns (result, sha256 or None)."""
-	from install_transaction import ACTIVE
+def manage_shim(shim_raw, record, args):
+	"""Take back an obsolete statusline launcher when ownership is verified by hash."""
+	if not isinstance(shim_raw, str) or not shim_raw:
+		return Result("statusline", "unchanged", "not recorded")
+	shim = Path(shim_raw).expanduser()
 	label = display(shim)
+	try:
+		bin_dir = _data_dir() / "bin"
+	except ConfigError:
+		return Result(label, "preserved", "data directory unavailable")
+	if not _in_dir(shim, bin_dir):
+		return Result(label, "preserved", "outside leos-agent data directory")
 	existed = shim.is_file()
 	if shim.exists() and not existed:
-		return Result(label, "error", "not a regular file; refusing to replace it"), None
-	raw = shim.read_bytes() if existed else None
-	current = raw.decode("utf-8", "replace") if existed else ""
-	lines = current.split("\n")
-	mine = existed and ((len(lines) > 1 and SHIM_MARKER in lines[1])
-		or (record is not None and record.get("shim_sha256") == digest(raw)))
-	if args.uninstall:
-		if not existed:
-			return Result(label, "unchanged", "not present"), None
-		if not mine:
-			return Result(label, "preserved", "leos-agent did not write it"), None
-		if args.writes:
-			remove_file(shim)
-		return Result(label, "removed"), None
-	if existed and not mine and not names_path(args, shim):
-		return Result(label, "conflict", f"leos-agent did not write it; move it, or re-run with --force {shim}"), None
-	sha = digest(encode(text))
-	if existed and current == text:
-		return Result(label, "unchanged"), sha
-	diff = unified(shim, current, text) if args.dry_run else ""
+		return Result(label, "error", "not a regular file; refusing to remove it")
+	if not existed:
+		return Result(label, "unchanged", "not present")
+	raw = shim.read_bytes()
+	mine = record is not None and record.get("shim_sha256") == digest(raw)
+	if not mine:
+		return Result(label, "preserved", "edited since leos-agent wrote it")
 	if args.writes:
-		if not shim.parent.is_dir():
-			os.makedirs(shim.parent, mode=0o700)
-		ACTIVE.get().stage(shim, encode(text), 0o700)
-	return Result(label, "updated" if existed else "created", diff=diff), sha
+		remove_file(shim)
+	return Result(label, "removed", "obsolete statusline launcher")
 
 
 def manage_statusline(root, cfg, args, receipt):
-	"""Set, keep or take back the launcher and the `statusLine` that runs it.
-
-	Written only on --statusline, and only when the setting is absent or already
-	ours; a different statusLine is a conflict until --force names the file. The
-	receipt keeps the value written, the one it displaced (with its source text),
-	whether the file was created, and the launcher's hash, so uninstall (or
-	rollback) puts the user's own setting back and removes the launcher.
-	"""
-	from jsonc_edit import drop_property, is_empty, properties, set_property
+	"""Migrate away any legacy statusLine and launcher recorded in the Claude receipt."""
+	del root
+	from jsonc_edit import clean, drop_property, is_empty, properties, set_property
 	path = cfg / "settings.json"
 	label = display(path)
-	raw = receipt.data.get("statusline")
+	raw = receipt.data.get("statusline") if receipt is not None else None
 	record = raw if isinstance(raw, dict) and isinstance(raw.get("value"), dict) else None
-	installing = getattr(args, "statusline", False) and not args.uninstall
-	if not installing and not args.uninstall:
-		# Plain installs leave the setting alone and keep what the receipt knew.
-		receipt.meta = {"statusline": record} if record else None
-		return []
-	if record is None and not installing:
+	if record is None:
 		return []
 	existed = path.is_file()
 	if path.exists() and not existed:
@@ -1106,57 +1057,37 @@ def manage_statusline(root, cfg, args, receipt):
 	_, spans, _ = properties(current)
 	present = "statusLine" in spans
 	value = spans["statusLine"][2] if present else None
-	delete = False
+	if present and value != record["value"]:
+		receipt.meta = None if args.uninstall else {"statusline": record}
+		return [Result(label, "preserved", "statusLine changed since leos-agent set it")]
 	extra = []
-	if args.uninstall:
-		if record.get("shim"):
-			extra.append(manage_shim(Path(record["shim"]), "", record, args)[0])
-		if not present:
-			return [Result(label, "unchanged", "statusLine already gone")] + extra
-		if value != record["value"]:
-			return [Result(label, "preserved", "statusLine changed since leos-agent set it")] + extra
-		if record.get("had_prior"):
-			text = record.get("prior_text")
-			if not isinstance(text, str) or json.loads(text) != record.get("prior"):
+	if record.get("shim"):
+		extra.append(manage_shim(record["shim"], record, args))
+	delete = False
+	if not present:
+		receipt.meta = None
+		return [Result(label, "unchanged", "statusLine already gone")] + extra
+	if record.get("had_prior"):
+		text = record.get("prior_text")
+		if isinstance(text, str):
+			try:
+				if json.loads(clean(text)) != record.get("prior"):
+					text = None
+			except ValueError:
 				text = None
-			updated = set_property(current, "statusLine", record.get("prior"), rendered=text)
-			detail = "put back your previous statusLine"
 		else:
-			updated, detail = drop_property(current, "statusLine"), ""
-			delete = record.get("created_file") is True and is_empty(updated)
-		if delete:
-			detail = "leos-agent created it and nothing else is in it"
+			text = None
+		updated = set_property(current, "statusLine", record.get("prior"), rendered=text)
+		detail = "put back your previous statusLine"
 	else:
-		if not cfg.is_dir():
-			raise ConfigError(f"{display(cfg)} does not exist, so claude is not configured here; "
-				f"{SETUP_HINTS['claude']}. leo-install never creates a harness config directory")
-		shim = shim_path()
-		wanted = statusline_value(shim)
-		ours = record is not None and value == record["value"]
-		if present and value != wanted and not ours and not names_path(args, path):
-			return [Result(label, "conflict", "settings.json already sets a different statusLine; re-run with "
-				f"--force {path} to replace it (uninstall puts it back)")]
-		shim_result, sha = manage_shim(shim, shim_text(root, cfg), record, args)
-		extra.append(shim_result)
-		new = {"value": wanted}
-		if sha:
-			new.update(shim=str(shim), shim_sha256=sha)
-		if ours:
-			new.update({k: record[k] for k in ("had_prior", "prior", "prior_text", "created_file") if k in record})
-		elif present and value != wanted:
-			new.update(had_prior=True, prior=value, prior_text=current[spans["statusLine"][0]:spans["statusLine"][1]],
-				created_file=False)
-		elif not present:
-			new.update(created_file=not existed)
-		receipt.meta = {"statusline": new}
-		updated = current if present and value == wanted else set_property(current, "statusLine", wanted)
-		detail = ""
-	if updated == current and existed:
-		status = "unchanged"
-	else:
-		status = "removed" if delete else ("updated" if existed else "created")
-	diff = unified(path, current if existed else "", "" if delete else updated) if args.dry_run and status != "unchanged" else ""
-	if args.writes and status != "unchanged":
+		updated, detail = drop_property(current, "statusLine"), "removed obsolete statusLine"
+		delete = record.get("created_file") is True and is_empty(updated)
+	if delete:
+		detail = "leos-agent created it and nothing else is in it"
+	receipt.meta = None
+	status = "removed" if delete else ("updated" if args.uninstall else "migrated")
+	diff = unified(path, current, "" if delete else updated) if args.dry_run else ""
+	if args.writes:
 		if delete:
 			remove_file(path)
 		else:
@@ -1164,7 +1095,29 @@ def manage_statusline(root, cfg, args, receipt):
 	return [Result(label, status, detail, diff=diff)] + extra
 
 
-def finish_receipt(receipt, args, results):
+_HANDBACK_MARKER_RE = re.compile(r"^(?:[0-9a-f]{64}\.json(?:\.lock)?|tmp\w+\.tmp)$")
+
+
+def cleanup_handbacks(args):
+	"""Remove obsolete handback marker files left by earlier Claude releases."""
+	try:
+		directory = _data_dir() / "handbacks"
+	except ConfigError:
+		return []
+	if directory.is_symlink() or not directory.is_dir():
+		return []
+	label = display(directory)
+	entries = list(directory.iterdir())
+	unknown = [p for p in entries if p.is_symlink() or not p.is_file() or not _HANDBACK_MARKER_RE.fullmatch(p.name)]
+	if unknown:
+		return [Result(label, "preserved", "contains files leos-agent did not write")]
+	if args.writes:
+		for item in entries:
+			remove_file(item)
+	return [Result(label, "removed", "obsolete handback markers")]
+
+
+def finish_receipt(receipt, args, results, keep_empty=True):
 	"""Take back copies the receipt lists that no target covers any more, then
 	write (or, on uninstall, remove) the receipt."""
 	out = []
@@ -1182,7 +1135,9 @@ def finish_receipt(receipt, args, results):
 		out.append(Result(display(path), "removed", "no longer shipped"))
 	if not args.writes or any(r.failed for r in results + out):
 		return out
-	if args.uninstall:
+	empty_after = not receipt.written and not receipt.meta and (
+		args.uninstall or (not keep_empty and not any(r.status == "preserved" for r in results + out)))
+	if empty_after:
 		if receipt.path.is_file():
 			remove_file(receipt.path)
 	else:
@@ -1201,16 +1156,15 @@ def finish_receipt(receipt, args, results):
 
 
 def _run_targets(harness, root, args):
-	# Read once per run, and only where a copy renders a model from it (Cursor and
-	# OpenCode profiles, OpenCode's policy): an invalid routing.json must not block
-	# another harness's legacy cleanup.
-	config = routing.load() if harness in ("cursor", "opencode") else None
+	# Read once per run, and only where a copy renders a model from it (OpenCode
+	# profiles and policy): an invalid routing.json must not block another
+	# harness's legacy cleanup or Cursor's retirement pass.
+	config = routing.load() if harness == "opencode" else None
 	cfg = config_dir(harness)
 	require_config_dir(harness, cfg)
-	# Claude's receipt exists only for the opt-in statusLine: with neither the flag
-	# nor an earlier receipt, a Claude install writes nothing of its own.
-	receipt = Receipt(cfg, harness) if harness in COPYING or (
-		harness == "claude" and (getattr(args, "statusline", False) or (cfg / RECEIPT).is_file())) else None
+	# Claude and Cursor get no new receipt: only load an existing receipt so
+	# obsolete copies, legacy statusLines, or preserved files can be retired.
+	receipt = Receipt(cfg, harness) if harness in COPYING or (cfg.is_dir() and (cfg / RECEIPT).is_file()) else None
 	targets = []
 
 	def migrate(path):
@@ -1223,7 +1177,8 @@ def _run_targets(harness, root, args):
 	def retire(dest, expected=None, model=None, why="retired profile"):
 		# Absent is the normal case, and says nothing worth a report line.
 		if dest.is_file():
-			receipt.covered.add(receipt.key(dest))
+			if receipt is not None:
+				receipt.covered.add(receipt.key(dest))
 			targets.append((display(dest), lambda: retire_copy(dest, args, receipt, display(dest), expected, model, why)))
 
 	def agents(kind):
@@ -1247,20 +1202,32 @@ def _run_targets(harness, root, args):
 
 	if harness in ("claude", "hermes", "pi"):
 		# The plugin or extension delivers everything; only an older release's
-		# policy block can be left in the harness's global instruction file.
+		# policy block (and for Claude, legacy statusLine/handbacks) can remain.
 		migrate(cfg / {"claude": "CLAUDE.md", "hermes": "SOUL.md", "pi": "AGENTS.md"}[harness])
-		if receipt is not None:
-			targets.append((display(cfg / "settings.json"), lambda: manage_statusline(root, cfg, args, receipt)))
+		if harness == "claude":
+			if receipt is not None:
+				targets.append((display(cfg / "settings.json"), lambda: manage_statusline(root, cfg, args, receipt)))
+			targets.append(("handbacks", lambda: cleanup_handbacks(args)))
 
 	elif harness == "codex":
 		migrate(cfg / "AGENTS.md")
 		agents("toml")
 
 	elif harness == "cursor":
-		# Global native agents are supported; global ~/.cursor/rules is not, so
-		# the rule an older release wrote there never loaded.
-		retire(cfg / "rules" / "leos-agent-routing.mdc", why="obsolete global routing rule")
-		agents("md")
+		# Cursor reads rules/preferences.md raw and portable skills directly from
+		# the plugin; obsolete global rules and generated agents are retired back.
+		if cfg.is_dir():
+			try:
+				cursor_cfg = routing.load()
+			except ValueError:
+				cursor_cfg = {}
+			retire(cfg / "rules" / "leos-agent-routing.mdc", why="obsolete global routing rule")
+			for name in CODEX_AGENTS + RETIRED_AGENTS:
+				src = root / "agents" / f"{name}.md"
+				retire(cfg / "agents" / f"{name}.md",
+					lambda n=name, s=src: native_agent(root, n, "cursor", cursor_cfg) if s.is_file() else None,
+					agent_model(name, "cursor", cursor_cfg),
+					why="no longer shipped for cursor")
 
 	elif harness == "opencode":
 		migrate(cfg / "AGENTS.md")
@@ -1305,7 +1272,7 @@ def _run_targets(harness, root, args):
 	for label, target in targets:
 		attempt(label, target)
 	if receipt is not None:
-		attempt(display(receipt.path), lambda: finish_receipt(receipt, args, results))
+		attempt(display(receipt.path), lambda: finish_receipt(receipt, args, results, keep_empty=harness not in ("claude", "cursor")))
 	return results, receipt
 
 
@@ -1321,7 +1288,9 @@ def run(harness, root, args):
 		# Its original bytes would be lost under a new commit's pending backup.
 		return [Result(harness, "error", f"an interrupted installation left {display(pending_path(backup))}; "
 			f"run leo-install.py {harness} --rollback first")]
-	tx = Transaction(backup, boundaries=(cfg, backup.parent))
+	data_root = backup.parent.parent
+	boundaries = (cfg, backup.parent, data_root) if harness == "claude" else (cfg, backup.parent)
+	tx = Transaction(backup, boundaries=boundaries)
 	token = ACTIVE.set(tx) if args.writes else None
 	try:
 		results, receipt = _run_targets(harness, root, args)
@@ -1351,6 +1320,11 @@ def run(harness, root, args):
 		created = None if receipt is None or receipt.created_dirs is None else \
 			[cfg.resolve() / d for d in receipt.created_dirs]
 		prune_empty_dirs(tx.changes, cfg, only=created)
+		if harness == "claude":
+			prune_empty_dirs(tx.changes, data_root, only=[data_root / "bin", data_root / "handbacks"])
+			handbacks = data_root / "handbacks"
+			if handbacks.is_dir() and not handbacks.is_symlink() and not any(handbacks.iterdir()):
+				handbacks.rmdir()
 		migrate_legacy_backup(legacy, backup, superseded=bool(tx.changes))
 		return results
 	except (ValueError, OSError) as exc:
@@ -1402,13 +1376,7 @@ def main(argv=None):
 	parser.add_argument("--force", nargs="*", metavar="PATH", default=None,
 		help="on install, replace the named files (a conflict, or a preserved older copy); "
 		"with no PATH, replace every conflicting file but no preserved copy")
-	parser.add_argument("--statusline", action="store_true",
-		help="claude only: also set Claude Code's statusLine to leos-agent's cost line; "
-		"never done without this flag, and a different statusLine needs --force <settings.json>")
 	args = parser.parse_args(argv)
-	if args.statusline and (args.harness != "claude" or args.uninstall or args.rollback):
-		parser.error("--statusline applies to a claude install, --dry-run or --check; "
-			"--uninstall and --rollback put the previous statusLine back on their own")
 	args.writes = not (args.dry_run or args.check)
 	if args.rollback:
 		from install_transaction import rollback
@@ -1423,7 +1391,8 @@ def main(argv=None):
 			# source is a backup an older release left in the config dir.
 			redo = backup_path(args.harness).with_name(f"{args.harness}-redo.json")
 			prepare_backup_dir(redo)
-			print(f"restored {rollback(source, boundary, redo=redo)} files")
+			extra = (backup_path(args.harness).parent.parent,) if args.harness == "claude" else ()
+			print(f"restored {rollback(source, boundary, redo=redo, extra_boundaries=extra)} files")
 			return 0
 		except (ValueError, OSError) as exc:
 			print(f"rollback refused: {exc}", file=sys.stderr)

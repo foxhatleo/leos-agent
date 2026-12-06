@@ -203,7 +203,7 @@ class ClaudeModelOrder(unittest.TestCase):
         self.assertIn("Do the work locally", pinned["retry"])
         self.assertNotIn("leo-parent", pinned["retry"])
 
-    def test_a_lens_keeps_cheap_and_standard_flexibility_and_never_exceeds_standard(self):
+    def test_a_lens_keeps_caller_ceiling_flexibility(self):
         reviewer = "claude-sonnet-5-5"
         for model in ("haiku", "sonnet"):
             with self.subTest(model=model):
@@ -211,10 +211,9 @@ class ClaudeModelOrder(unittest.TestCase):
                 self.assertEqual((named["action"], named["reason"], named["updated_input"]), ("allow", "within-ceiling", None))
         over = self.route({"subagent_type": "leos-agent:leo-lens", "model": "opus"}, reviewer)
         self.assertEqual((over["action"], over["reason"], over["updated_input"]["model"]), ("correct", "over-ceiling", "sonnet"))
-        # Under an opus parent, an opus lens is capped to standard (sonnet).
-        over_tier = self.route({"subagent_type": "leos-agent:leo-lens", "model": "opus"}, "claude-opus-5-5")
-        self.assertEqual((over_tier["action"], over_tier["reason"], over_tier["updated_input"]["model"]),
-                         ("correct", "tier-ceiling", "sonnet"))
+        # Under an opus parent, an explicit opus lens is within the parent's ceiling (e.g. validation).
+        within = self.route({"subagent_type": "leos-agent:leo-lens", "model": "opus"}, "claude-opus-5-5")
+        self.assertEqual((within["action"], within["reason"], within["updated_input"]), ("allow", "within-ceiling", None))
         # Without a model and no override, leo-lens inherits untouched.
         unnamed = self.route({"subagent_type": "leos-agent:leo-lens"}, "claude-opus-5-5")
         self.assertEqual((unnamed["action"], unnamed["reason"], unnamed["updated_input"]), ("allow", "inherits-parent", None))

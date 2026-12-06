@@ -15,9 +15,8 @@ Use a brief read-only preflight if needed to identify the PR and its size. For
 a small change, read `reference/procedure.md` and review locally. For
 substantial work, delegate to **leo-reviewer** with fresh context (Codex:
 `fork_turns="none"`), capped to the parent: standard tier, premium for a
-consequential PR (auth, security, data migration, money, or the user says so)
-or after `Result: escalate`. Wait for its result. Do not preload the procedure
-or diff here.
+consequential PR (auth, security, data migration, money, or the user says so).
+Wait for its result. Do not preload the procedure or diff here.
 
 Brief: PR number, OWNER/REPO, repository directory, focus hints, absolute
 plugin root, `<plugin-root>/skills/review-pr/reference/procedure.md`, and any

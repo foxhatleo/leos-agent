@@ -223,20 +223,9 @@ def _claude(result, args, agent, tier, requested, parent, config, catalog, effec
         shipped_std = routing.DEFAULTS["claude"]["standard"]
         entry = routing.profile(config, "claude", "standard")
         configured = entry["model"] if entry else None
-        tier_target = configured or shipped_std
         has_override = bool(configured and configured != shipped_std)
-        tier_capped = False
         if requested:
-            if requested == "inherit":
-                selected = None
-            else:
-                if _claude_cap_or_block(result, args, requested, parent, catalog, inherits=True):
-                    return result
-                if pricing.compare(requested, tier_target, catalog)["status"] == "over-ceiling":
-                    selected = tier_target
-                    tier_capped = True
-                else:
-                    selected = requested
+            selected = None if requested == "inherit" else requested
         elif has_override:
             selected = configured
         else:
@@ -247,14 +236,6 @@ def _claude(result, args, agent, tier, requested, parent, config, catalog, effec
         if _claude_cap_or_block(result, args, selected, parent, catalog, inherits=True):
             return result
         status = (result["price"] or {}).get("status")
-        if tier_capped:
-            if tier_target not in CLAUDE_ALIASES:
-                result.update(reason="unsupported-native-model", effective_model=None)
-                return result
-            updated = copy.deepcopy(args)
-            updated["model"] = tier_target
-            result.update(action="correct", reason="tier-ceiling", updated_input=updated)
-            return result
         if requested:
             result["reason"] = ("parent-model-unavailable" if not parent else
                                 "within-ceiling" if status == "allowed" else "price-unknown")

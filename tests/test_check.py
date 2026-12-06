@@ -39,7 +39,8 @@ class TestPluginRootLint(unittest.TestCase):
     def test_every_script_invocation_goes_through_the_placeholder(self):
         self.assertEqual(check.plugin_root_violations('python3 "<plugin-root>/scripts/doctor.py" --json\n'), [])
         for line in ("python3 /opt/leos-agent/scripts/doctor.py", "   python3 scripts/doctor.py --json",
-                     'python3 "$ROOT/scripts/doctor.py"'):
+                     'python3 "$ROOT/scripts/doctor.py"', "FOO=1 python3 scripts/doctor.py",
+                     "true && python3 scripts/doctor.py"):
             with self.subTest(line=line):
                 self.assertTrue(check.plugin_root_violations(line + "\n"))
 

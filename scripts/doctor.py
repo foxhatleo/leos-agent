@@ -21,7 +21,6 @@ import routing
 import routing_engine
 from routing_engine import CAPABILITIES
 import settings_probe
-import statusline_shim
 import state
 
 # The age past which a catalog is called stale: the refresher retries daily,
@@ -48,7 +47,7 @@ def opencode_runtime(issues):
         result["skills"] = "registered by the plugin; leo-install keeps only copies the user edited"
     elif version and version < (1, 4):
         issues.append("OpenCode %d.%d cannot load leos-agent's plugin, which needs OpenCode 1.4 or later: the dispatch "
-                      "guard and observer are inactive" % version)
+                      "guard is inactive" % version)
     return result
 
 
@@ -140,58 +139,31 @@ def subagent_model(loaded, issues):
 
 
 def statusline(loaded, issues):
-    """Whether Claude's statusLine is leos-agent's cost line. Opt-in (leo-install.py
-    claude --statusline); reported, never changed here. Another tool's command is
-    named only as "other", never echoed. The launcher is read, not run: its two
-    baked paths go through the same resolution it uses at run time."""
+    """Read-only check for a legacy leos-agent statusLine entry in Claude settings.
+
+    Current releases no longer install a statusLine; if settings.json still
+    names a removed leos-agent launcher or script, warn cleanly so the user can
+    run `leo-install.py claude` to clean it up. Another tool's command is named
+    only as "other", never echoed.
+    """
     found = settings_probe.setting("statusLine", loaded, env_key=False)
     value = found["value"]
     command = value.get("command") if isinstance(value, dict) else None
     result = {"installed": False, "set_in": found["set_in"]}
     if value is None:
-        result["status"] = "off (opt in with leo-install.py claude --statusline)"
+        result["status"] = "off (statusLine feature removed)"
         return result
     try:
-        script = shlex.split(command)[-1] if isinstance(command, str) else ""
+        parts = shlex.split(command) if isinstance(command, str) else []
     except ValueError:
-        script = ""
+        parts = []
+    script = parts[-1] if parts else ""
     name, folder = os.path.basename(script), os.path.basename(os.path.dirname(script))
-    if not ((name, folder) in (("statusline", "bin"), ("statusline.py", "scripts"))):
+    if (name, folder) not in (("statusline", "bin"), ("statusline.py", "scripts")):
         result["status"] = "another statusLine is set; leos-agent leaves it alone"
         return result
-    result.update(installed=True, script=settings_probe.clean(script, 200))
-    again = "re-run leo-install.py claude --statusline"
-    try:
-        with open(script, encoding="utf-8") as handle:
-            text = handle.read()
-    except (OSError, UnicodeDecodeError):
-        text = None
-    if name == "statusline.py":
-        result["script_exists"] = text is not None
-        result["status"] = "installed" if text is not None else "installed but the script is gone"
-        if text is None:
-            issues.append(f"statusLine points at a statusline.py that no longer exists; {again}")
-        return result
-    lines = (text or "").split("\n")
-    marked = len(lines) > 1 and "Managed by leos-agent" in lines[1]
-    constants = {}
-    for key in ("FALLBACK", "CONFIG"):
-        match = re.search(rf'(?m)^{key} = ("(?:[^"\\]|\\.)*")$', text or "")
-        try:
-            constants[key] = json.loads(match.group(1)) if match else None
-        except ValueError:
-            constants[key] = None
-    if text is None or not marked or None in constants.values():
-        result.update(status="installed but the launcher is missing or not leos-agent's", resolves=False)
-        issues.append(f"statusLine points at a launcher that is missing or not leos-agent's; {again}")
-        return result
-    root = statusline_shim.resolve(constants["FALLBACK"], constants["CONFIG"])
-    result.update(resolves=root is not None, plugin_root=settings_probe.clean(root, 200) if root else None)
-    if root is None:
-        result["status"] = "installed but the launcher finds no plugin to run"
-        issues.append(f"the statusLine launcher finds no leos-agent plugin with scripts/statusline.py; {again}")
-    else:
-        result["status"] = "installed"
+    result.update(installed=True, script=settings_probe.clean(script, 200), status="legacy statusLine configured")
+    issues.append("statusLine still points at a legacy leos-agent launcher or script; run leo-install.py claude to clean it up")
     return result
 
 
@@ -348,6 +320,79 @@ def tier_ladder(harness, config, catalog=None):
     return result
 
 
+def _yaml_scalar(raw):
+    text = raw.strip()
+    if not text or text.startswith("#"):
+        return None
+    if text[0] in ("'", '"') and len(text) >= 2 and text[0] == text[-1]:
+        return text[1:-1].strip() or None
+    if " #" in text:
+        text = text.split(" #", 1)[0].strip()
+    if text in ("null", "~", "{}"):
+        return None
+    return text or None
+
+
+def hermes_delegation(issues, catalog=None):
+    """Static check of $HERMES_HOME/config.yaml delegation.model vs main model."""
+    home = os.environ.get("HERMES_HOME", "").strip()
+    cfg_dir = Path(os.path.expanduser(home)) if home else Path.home() / ".hermes"
+    cfg_path = cfg_dir / "config.yaml"
+    result = {"path": str(cfg_path), "exists": cfg_path.is_file()}
+    if not cfg_path.is_file():
+        return result
+    try:
+        if cfg_path.stat().st_size > 512 * 1024:
+            result["status"] = "skipped (config.yaml exceeds 512 KiB)"
+            return result
+        lines = cfg_path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        result["status"] = "unreadable"
+        return result
+    section = None
+    main_model = None
+    delegation_model = None
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent == 0:
+            section = None
+            if ":" not in stripped:
+                continue
+            key, _, val = stripped.partition(":")
+            key = key.strip()
+            scalar = _yaml_scalar(val)
+            if key == "model":
+                if scalar is not None:
+                    main_model = scalar
+                else:
+                    section = "model"
+            elif key == "delegation" and scalar is None:
+                section = "delegation"
+        elif section == "model" and ":" in stripped:
+            subkey, _, val = stripped.partition(":")
+            if subkey.strip() in ("default", "model", "name") and main_model is None:
+                main_model = _yaml_scalar(val)
+        elif section == "delegation" and ":" in stripped:
+            subkey, _, val = stripped.partition(":")
+            if subkey.strip() == "model" and delegation_model is None:
+                delegation_model = _yaml_scalar(val)
+    result["main_model"] = main_model
+    result["delegation_model"] = delegation_model
+    if not main_model or not delegation_model:
+        return result
+    verdict = pricing.compare(delegation_model, main_model, catalog if catalog is not None else pricing.load())
+    result["price_check"] = verdict["status"]
+    if verdict["status"] == "over-ceiling":
+        issues.append(
+            f"Hermes delegation.model ({delegation_model!r}) is priced above main model ({main_model!r}); "
+            "adjust config.yaml to avoid expensive subagents"
+        )
+    return result
+
+
 def diagnose(harness, root=None):
     root = Path(root) if root else payload.plugin_root()
     report = {"harness": harness, "root": str(root), "capabilities": CAPABILITIES[harness],
@@ -413,6 +458,7 @@ def diagnose(harness, root=None):
     if harness == "hermes":
         report["tiers"] = {"status": "unsupported", "saved_mappings_applied": False}
         report["native_delegation_setting"] = "Preserved; not managed by this installer."
+        report["hermes_config"] = hermes_delegation(report["issues"])
     return report
 
 

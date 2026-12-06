@@ -207,7 +207,7 @@ class Transaction:
             os.replace(pending, self.backup)
 
 
-def rollback(backup, boundary=None, redo=None):
+def rollback(backup, boundary=None, redo=None, extra_boundaries=()):
     """Undo an installation. `boundary` bounds the empty-directory cleanup.
 
     A pending backup beside `backup` belongs to a commit that was interrupted
@@ -225,7 +225,7 @@ def rollback(backup, boundary=None, redo=None):
     if not isinstance(data, dict) or data.get("schema") not in (1, 2) or not isinstance(data.get("files"), list):
         raise TransactionError("invalid installation backup")
     redo = Path(redo) if redo is not None else backup.with_name(backup.name.split(".")[0] + "-redo.json")
-    tx = Transaction(redo, None if boundary is None else (boundary, backup.parent, redo.parent))
+    tx = Transaction(redo, None if boundary is None else (boundary, backup.parent, redo.parent) + tuple(extra_boundaries))
     for entry in data["files"]:
         if not isinstance(entry, dict):
             raise TransactionError("invalid backup entry")

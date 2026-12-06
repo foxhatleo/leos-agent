@@ -19,7 +19,7 @@
   "interface": {
     "displayName": "Leo's Agent",
     "shortDescription": "Adaptive delegation and cost-aware routing",
-    "longDescription": "Choose whether delegation is worthwhile, select an appropriate cheap, standard, or current-parent model, and guard against known price increases. Detailed workflows load on demand.",
+    "longDescription": "Keep small or dependent work local, delegate independent verifiable work to cheap, standard, or premium workers capped at the parent's reference price, and load detailed workflows on demand.",
     "developerName": "Leo Liang",
     "category": "Developer Tools",
     "capabilities": [

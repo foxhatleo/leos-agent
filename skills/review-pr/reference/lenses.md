@@ -72,8 +72,7 @@ A repository-rules lens reads rule files at the base SHA via
 `ghreview.py repo-rules -R OWNER/REPO -n N --commit SHA` instead, and reports
 a violation only when its `note` quotes the exact rule broken.
 
-Reply with this JSON object first, then the two worker lines your profile asks
-for (`Result:` and `Verified:`), and nothing else:
+Reply with this JSON object and nothing else:
 
 ```json
 {"status":"done", "covered_paths":["src/a.ts"], "gaps":[],
