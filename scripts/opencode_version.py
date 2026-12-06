@@ -13,8 +13,9 @@ def probe(timeout=5):
     if not binary:
         return "opencode is not on PATH", None
     try:
-        out = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=timeout,
-                             stdin=subprocess.DEVNULL).stdout.strip()
+        result = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=timeout,
+                                stdin=subprocess.DEVNULL)
+        out = result.stdout.strip() if result.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         out = ""
     match = re.search(r"(\d+)\.(\d+)(?:\.\d+)*", out)

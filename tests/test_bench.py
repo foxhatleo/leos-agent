@@ -90,6 +90,19 @@ class Statistics(unittest.TestCase):
         self.assertIsNone(hl["low"])
         self.assertEqual(hl["estimate"], 0.3)
         self.assertIsNotNone(bench.hodges_lehmann([0.1] * 6, 0.95)["low"])
+        # Zero differences are dropped consistently with wilcoxon().
+        with_zeros = bench.hodges_lehmann([0.0, 0.0, 0.1, 0.2, 0.3, 0.4, 0.5], 0.95)
+        self.assertIsNone(with_zeros["low"])
+        all_zero = bench.hodges_lehmann([0.0, 0.0, 0.0], 0.95)
+        self.assertEqual(all_zero, {"estimate": 0.0, "low": None, "high": None, "confidence": None})
+
+    def test_invalid_alpha_or_confidence_is_rejected(self):
+        for bad in (0, 1, -0.1, 1.2, float("nan"), True):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    bench.summarize([], alpha=bad)
+                with self.assertRaises(ValueError):
+                    bench.hodges_lehmann([1.0], confidence=bad)
 
     def test_sign_test(self):
         self.assertEqual(bench.sign_test(0, 0), 1.0)
@@ -167,9 +180,33 @@ class Parsing(unittest.TestCase):
         self.assertEqual(summary["correctness"], {"n": 1, "with": 1, "without": 1, "with_only_correct": 0,
                                                   "without_only_correct": 0, "p": 1.0})
         case = summary["cases"][0]
+        self.assertEqual(case["n"], 1)
         self.assertEqual((case["with_correct"], case["without_correct"]), (1, 1))
         self.assertEqual((case["with_cost_median"], case["without_cost_median"]), (0.2, 0.5))
         self.assertTrue(any("errored" in line for line in summary["verdict"]))
+
+    def test_per_model_costs_and_eval_env_and_ledger_sanitization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t_with = Path(tmp, "with.jsonl")
+            t_without = Path(tmp, "without.jsonl")
+            t_with.write_text(trace_lines({"claude-opus-5": (10, 0, 0, 5, 0.2), "claude-haiku-5": (5, 0, 0, 2, 0.02)}, children=2))
+            t_without.write_text(trace_lines({"claude-opus-5": (20, 0, 0, 10, 0.4)}, children=0))
+            data = result({"case1": ([arm_run(0.22, trace=str(t_with))], [arm_run(0.4, trace=str(t_without))])})
+            summary = bench.report([data], {
+                str(t_with): bench.usage_from_trace(str(t_with)),
+                str(t_without): bench.usage_from_trace(str(t_without)),
+            })
+            self.assertAlmostEqual(summary["model_costs"]["with"]["claude-haiku-5"], 0.02)
+            self.assertAlmostEqual(summary["model_costs"]["without"]["claude-opus-5"], 0.4)
+            self.assertIn("with models", bench.render(summary))
+        env = bench.eval_env({
+            "PATH": "/usr/bin",
+            "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
+            "LEOS_AGENT_LOCAL_PATH": "/tmp/x",
+            "LEOS_AGENT_HARNESS": "claude",
+        })
+        self.assertEqual(env, {"PATH": "/usr/bin"})
+        self.assertEqual(bench._sanitize_ledger_field("a|b\nc"), "a b c")
 
 
 class Verdict(unittest.TestCase):

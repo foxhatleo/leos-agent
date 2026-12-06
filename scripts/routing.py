@@ -143,8 +143,7 @@ def stanza(harness, config):
     """Small stable routing instructions; full price metadata stays off-prompt."""
     if harness == "hermes":
         return ("Hermes has no per-task model tiers. Decide whether delegation is worthwhile; "
-                "use its existing native delegation model. The installer does not change that setting. "
-                "The guard checks known child/parent prices when observable.")
+                "use its existing native delegation model. The installer does not change that setting.")
     assignments = []
     for role in ("cheap", "standard", "premium"):
         entry = profile(config, harness, role)
@@ -156,7 +155,7 @@ def stanza(harness, config):
     if harness == "codex":
         return line + " Choose a native tier profile and explicitly set its model at spawn. The guard requires the tier model capped to the parent; our profiles do not pin models."
     if harness == "opencode":
-        return line + " Use installed native tier agents; task calls have no model field."
+        return line + " Use installed native tier agents (or `model` on OpenCode 2 `subagent`); OpenCode 1 `task` has no model field."
     return line + " Use only model/profile selection supported by this harness; report unavailable routing."
 
 

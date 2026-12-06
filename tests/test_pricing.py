@@ -233,3 +233,45 @@ class ModelPrices(unittest.TestCase):
             self.assertEqual(pricing.resolve(name, data).status, "unknown", name)
         # 5.6 is 0.4 from both 5.2 and 6; an equal gap prefers the same major version.
         self.assertEqual(pricing.resolve("gpt-5.6-luna", data).report()["reference_model"], "openai/gpt-5.2-luna")
+
+    def test_version_tuples_order_4_10_above_4_8_and_4_1(self):
+        data = catalog(("anthropic/claude-opus-4.1", 1, 2), ("anthropic/claude-opus-4.8", 2, 4),
+                       ("anthropic/claude-opus-4.10", 3, 6))
+        self.assertEqual(pricing.resolve("claude-opus", data).report()["reference_model"], "anthropic/claude-opus-4.10")
+        self.assertEqual(pricing.resolve("claude-opus-4.9", data).status, "unknown")  # equidistant 1 from 4.8 and 4.10
+        self.assertEqual(pricing.resolve("claude-opus-4.11", data).report()["reference_model"], "anthropic/claude-opus-4.10")
+
+    def test_hyphenated_dates_and_batch_slug_collisions(self):
+        data = pricing.snapshot({"data": [
+            {"id": "openai/gpt-5-pro", "canonical_slug": "openai/gpt-5-pro-2025-10-06",
+             "pricing": {"prompt": "15", "completion": "120"}},
+            {"id": "openai/gpt-5-pro:batch", "canonical_slug": "openai/gpt-5-pro-2025-10-06",
+             "pricing": {"prompt": "7.5", "completion": "60"}},
+        ]})
+        self.assertEqual(pricing.identity("gpt-5-pro-2025-10-06"), ("gpt", "pro", (5,)))
+        self.assertEqual(pricing.resolve("openai/gpt-5-pro-2025-10-06", data).report()["reference_model"], "openai/gpt-5-pro")
+        self.assertEqual(pricing.resolve("openai/gpt-5-pro:batch", data).report()["reference_model"], "openai/gpt-5-pro:batch")
+
+    def test_nearby_prefers_undated_plain_endpoint_over_dated_tie(self):
+        data = catalog(("anthropic/claude-opus-5.5", 5, 25), ("anthropic/claude-opus-5.5-20260921", 6, 30))
+        self.assertEqual(pricing.resolve("claude-opus", data).report()["reference_model"], "anthropic/claude-opus-5.5")
+        self.assertEqual(pricing.resolve("claude-opus-5.6", data).report()["reference_model"], "anthropic/claude-opus-5.5")
+
+    def test_load_prefers_newer_bundled_amendments_over_stale_cache(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, LEOS_AGENT_LOCAL_PATH=tmp):
+            stale = catalog(("openai/gpt-6-luna", 99, 99))
+            stale["fetched_at"] = 100
+            pricing.cache_path().write_text(json.dumps(stale), encoding="utf-8")
+            loaded = pricing.load()
+            self.assertGreater(len(loaded["models"]), 1)
+
+    def test_snapshot_skips_malformed_entry_and_compares_1h_cache_writes(self):
+        snap = pricing.snapshot({"data": [
+            {"id": "openai/gpt-6-luna", "pricing": {"prompt": "bad"}},
+            {"id": "anthropic/claude-sonnet-5.5", "pricing": {"prompt": "3", "completion": "15", "input_cache_write_1h": "4"}},
+            {"id": "anthropic/claude-haiku-5.5", "pricing": {"prompt": "1", "completion": "5", "input_cache_write_1h": "5"}},
+        ]})
+        self.assertEqual(len(snap["models"]), 2)
+        crossover = pricing.compare("haiku 5.5", "sonnet 5.5", snap)
+        self.assertEqual((crossover["status"], crossover["basis"]), ("unknown", "cache-rate"))
+

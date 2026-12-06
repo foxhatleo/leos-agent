@@ -24,9 +24,6 @@ BUNDLED = Path(__file__).resolve().parents[1] / "payload" / "model-prices.json"
 FAMILIES = ("claude", "gpt", "deepseek", "kimi", "glm", "qwen")
 MAX_BYTES = 8 * 1024 * 1024
 TTL = 86400
-# The widest version gap an estimate may bridge: one major step, or any
-# distance within the same major version up to that.
-NEARBY_VERSION_GAP = Decimal(1)
 # Keys of a conditional rate row that are prices. Every other key is a
 # condition. Only a prompt-size threshold has an ordering the comparison can
 # evaluate point by point; any other condition falls back to rate ranges.
@@ -34,6 +31,7 @@ PRICE_KEYS = frozenset(("prompt", "completion", "input_cache_read", "input_cache
                         "web_search", "image", "image_output", "audio", "audio_output", "request",
                         "internal_reasoning"))
 THRESHOLD = "min_prompt_tokens"
+_DATED_SUFFIX_RE = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{8}|\d{4}|latest)$")
 # Claude on Amazon Bedrock is `anthropic.` plus the first-party name and a
 # `-v<n>[:<n>]` revision, optionally behind a cross-region inference prefix;
 # the prefixes are the ones Claude Code itself recognizes. Vertex AI appends
@@ -58,10 +56,10 @@ def decimal(value):
 def identity(name):
     """Provider-independent family, preserved variant, and numeric version.
 
-Only recognized family grammar is normalized. No edit-distance matching across
-variants, sizes, paid/free endpoints, or unknown provider prefixes. Claude's
-Bedrock and Vertex IDs share the identity of the first-party ID.
-"""
+    Only recognized family grammar is normalized. No edit-distance matching across
+    variants, sizes, paid/free endpoints, or unknown provider prefixes. Claude's
+    Bedrock and Vertex IDs share the identity of the first-party ID.
+    """
     if not isinstance(name, str):
         return None
     value = name.lower().strip().lstrip("~")
@@ -77,7 +75,7 @@ Bedrock and Vertex IDs share the identity of the first-party ID.
     if provider_id:
         value = provider_id.group(1)
     value = value.replace("_", "-").replace(" ", "-")
-    value = re.sub(r"-(?:\d{8}|\d{4}|latest)$", "", value)
+    value = _DATED_SUFFIX_RE.sub("", value)
     if value in ("haiku", "sonnet", "opus", "fable"):
         value = "claude-" + value
     elif re.match(r"^(?:haiku|sonnet|opus|fable)-", value):
@@ -97,9 +95,45 @@ Bedrock and Vertex IDs share the identity of the first-party ID.
     return family, variant, version
 
 
-def _version_number(version):
-    """(6, 5) -> 6.5, (6,) -> 6: the version as written, for distances."""
-    return Decimal(".".join(str(part) for part in version)) if version else Decimal(0)
+def _pad_version(version, width):
+    return tuple(version[:width]) + (0,) * max(0, width - len(version))
+
+
+def _version_distance(version, other, width):
+    """Comparable integer-tuple distance within one major step, or None."""
+    cur = _pad_version(version, width)
+    oth = _pad_version(other, width)
+    major_gap = oth[0] - cur[0]
+    if major_gap == 0:
+        return (0,) + tuple(abs(o - c) for o, c in zip(oth[1:], cur[1:]))
+    if major_gap == -1:
+        if cur[1:] > oth[1:]:
+            return None
+        return (1,) + tuple(c - o for c, o in zip(cur[1:], oth[1:]))
+    if major_gap == 1:
+        if oth[1:] > cur[1:]:
+            return None
+        return (1,) + tuple(o - c for o, c in zip(oth[1:], cur[1:]))
+    return None
+
+
+def _valid_model_entry(row):
+    if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+        return False
+    prices = row.get("pricing")
+    if not isinstance(prices, dict):
+        return False
+    for key, value in prices.items():
+        if key != "overrides" and decimal(value) is None:
+            return False
+    overrides = prices.get("overrides", [])
+    if not isinstance(overrides, list) or any(not isinstance(v, dict) for v in overrides):
+        return False
+    for override in overrides:
+        for key in PRICE_KEYS:
+            if key in override and decimal(override[key]) is None:
+                return False
+    return True
 
 
 def snapshot(raw, fetched_at=None):
@@ -109,25 +143,14 @@ def snapshot(raw, fetched_at=None):
     seen = set()
     for row in raw["data"]:
         if not isinstance(row, dict) or not isinstance(row.get("id"), str):
-            raise PricingError("invalid model entry")
+            continue
         if identity(row["id"]) is None:
             continue
         if row["id"] in seen:
             raise PricingError("duplicate model entry: " + row["id"])
         seen.add(row["id"])
-        prices = row.get("pricing")
-        if not isinstance(prices, dict):
-            raise PricingError("missing pricing for " + row["id"])
-        for key, value in prices.items():
-            if key != "overrides" and decimal(value) is None:
-                raise PricingError("invalid price for " + row["id"])
-        overrides = prices.get("overrides", [])
-        if not isinstance(overrides, list) or any(not isinstance(v, dict) for v in overrides):
-            raise PricingError("invalid conditional rates for " + row["id"])
-        for override in overrides:
-            for key in ("prompt", "completion", "input_cache_read", "input_cache_write"):
-                if key in override and decimal(override[key]) is None:
-                    raise PricingError("invalid conditional price for " + row["id"])
+        if not _valid_model_entry(row):
+            continue
         models.append({k: row[k] for k in ("id", "canonical_slug", "name", "created", "pricing") if k in row})
     if not models:
         raise PricingError("catalog contains no supported model families")
@@ -138,16 +161,33 @@ def cache_path():
     return Path(_data_root()) / "model-prices.json"
 
 
+def _catalog_stamp(data):
+    vals = [v for v in (data.get("fetched_at"), data.get("amended_at"))
+            if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    return max(vals) if vals else 0
+
+
+def _read_catalog(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("schema") == 1 and isinstance(data.get("models"), list):
+            snapshot({"data": data["models"]})
+            return data
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    return None
+
+
 def load():
-    """Read without creating files. Corrupt caches fall back to the snapshot."""
-    for path in (cache_path(), BUNDLED):
-        try:
-            data = json.loads(path.read_text())
-            if data.get("schema") == 1 and isinstance(data.get("models"), list):
-                snapshot({"data": data["models"]})
-                return data
-        except (OSError, ValueError, TypeError, AttributeError):
-            continue
+    """Read without creating files. Newer bundled amendments beat stale local caches."""
+    local = _read_catalog(cache_path())
+    bundled = _read_catalog(BUNDLED)
+    if local and bundled:
+        return bundled if _catalog_stamp(bundled) > _catalog_stamp(local) else local
+    if local:
+        return local
+    if bundled:
+        return bundled
     return {"schema": 1, "source": SOURCE, "fetched_at": None, "models": []}
 
 
@@ -168,17 +208,21 @@ class Match:
 
 def resolve(name, catalog=None):
     rows = (catalog if catalog is not None else load())["models"]
-    exact = [r for r in rows if name == r["id"] or name == r.get("canonical_slug")]
-    if len(exact) == 1:
-        return Match(name, "exact", exact[0])
+    exact_id = [r for r in rows if name == r["id"]]
+    if len(exact_id) == 1:
+        return Match(name, "exact", exact_id[0])
+    exact_slug = [r for r in rows if name == r.get("canonical_slug")]
+    if len(exact_slug) > 1 and isinstance(name, str) and not name.endswith(":batch"):
+        non_batch = [r for r in exact_slug if not r["id"].endswith(":batch")]
+        if non_batch:
+            exact_slug = non_batch
+    if len(exact_slug) == 1:
+        return Match(name, "exact", exact_slug[0])
     key = identity(name)
     if key is None:
         return Match(name, "unknown")
     candidates = [r for r in rows if identity(r["id"]) == key]
-    # A plain model and several dated revisions can normalize identically.
-    # Prefer the undated public endpoint; never pick between differing prices
-    # arbitrarily when only dated endpoints exist.
-    plain = [r for r in candidates if not re.search(r"-(?:\d{4}|\d{8}|latest)$", r["id"]) and not r["id"].startswith("~")]
+    plain = [r for r in candidates if not _DATED_SUFFIX_RE.search(r["id"]) and not r["id"].startswith("~")]
     if len(plain) == 1:
         return Match(name, "alias", plain[0])
     if len(candidates) == 1:
@@ -186,28 +230,32 @@ def resolve(name, catalog=None):
     if candidates:
         return Match(name, "unknown")
     family, variant, version = key
-    nearby = []
-    current = _version_number(version)
+    matched = []
     for row in rows:
         item = identity(row["id"])
         if not item or item[:2] != (family, variant) or not item[2] or row["id"].startswith("~"):
             continue
-        other = _version_number(item[2])
+        matched.append((item[2], row))
+    if not matched:
+        return Match(name, "unknown")
+    width = max(len(version), *(len(v) for v, _ in matched), 2)
+    nearby = []
+    for other_version, row in matched:
         if version:
-            # One numeric gap for every family: 6.5 sits 0.5 from 6 and 0.9
-            # from 5.6. An equal gap prefers the same major version, so 5 is
-            # estimated from 5.5 rather than from 4.5.
-            gap = abs(other - current)
-            if gap > NEARBY_VERSION_GAP:
+            distance = _version_distance(version, other_version, width)
+            if distance is None:
                 continue
-            distance = (gap, item[2][0] != version[0])
         else:
-            distance = (-other, False)
+            distance = tuple(-part for part in _pad_version(other_version, width))
         nearby.append((distance, row))
     if not nearby:
         return Match(name, "unknown")
     best = min(distance for distance, _ in nearby)
     winners = [row for distance, row in nearby if distance == best]
+    if len(winners) > 1:
+        plain_winners = [r for r in winners if not _DATED_SUFFIX_RE.search(r["id"]) and not r["id"].startswith("~")]
+        if len(plain_winners) == 1:
+            winners = plain_winners
     if len(winners) != 1:
         return Match(name, "unknown")
     return Match(name, "estimated" if version else "alias", winners[0])
@@ -227,7 +275,7 @@ def _steps(match):
     return sorted(steps, key=lambda step: step[0])
 
 
-CACHE_KEYS = ("input_cache_read", "input_cache_write")
+CACHE_KEYS = ("input_cache_read", "input_cache_write", "input_cache_write_1h")
 
 
 def _rate(row, base, key, cached):
@@ -255,22 +303,7 @@ def _rates_at(match, steps, tokens, keys):
 
 
 def compare(child, parent, catalog=None):
-    """Return allowed/over-ceiling/unknown with auditable reference matches.
-
-Prompt and completion rates decide the ceiling. A child is allowed only when
-its cache read and cache write rates are no dearer as well: a dispatched child
-mostly re-reads cached context, so one cheaper per prompt token but dearer per
-cached token is a crossover (basis cache-rate), never proof of savings. A
-model that lists no rate for a cache category is compared at its prompt rate
-there, which is what it bills those tokens at.
-Prompt-size tiers are compared at every threshold either model has, with both
-models priced for the same request. A child priced at or above the parent at
-the base rate is over the ceiling even when a long-prompt tier crosses over:
-the base rate is what ordinary dispatches pay. Other conditional rates are
-compared as ranges, so only unambiguous dominance enforces the ceiling.
-Search/image charges are reported by accounting, not assumed for every text
-request. Fixed request/reasoning fees make this comparison unknown.
-"""
+    """Return allowed/over-ceiling/unknown with auditable reference matches."""
     catalog = catalog if catalog is not None else load()
     c, p = resolve(child, catalog), resolve(parent, catalog)
     report = {"child": c.report(), "parent": p.report(), "source": SOURCE,
@@ -281,7 +314,6 @@ request. Fixed request/reasoning fees make this comparison unknown.
         report["status"] = "allowed"
         return report
     status, basis = _dominance(c, p, ("prompt", "completion"))
-    # A cache category counts when either model prices it.
     cache = [key for key in CACHE_KEYS if key in _cached(c) | _cached(p)]
     if status == "allowed" and cache:
         status, basis = _dominance(c, p, ("prompt", "completion", *cache))
@@ -334,8 +366,6 @@ def _dominance(c, p, keys):
                 for override in match.pricing.get("overrides", [])]
 
     if schedule(c) == schedule(p):
-        # When schedules agree, compare corresponding rates. Taking unrelated
-        # min/max ranges would miss Terra > Sol under every matching condition.
         pairs = [(c.pricing, p.pricing)] + list(zip(c.pricing.get("overrides", []), p.pricing.get("overrides", [])))
         rates = [(_rate(cv, c.pricing, k, _cached(c)), _rate(pv, p.pricing, k, _cached(p)))
                  for cv, pv in pairs for k in keys]
@@ -354,8 +384,6 @@ def _dominance(c, p, keys):
 def refresh(force=False, opener=None):
     """Nonblocking lock, bounded HTTP, atomic replacement; retain old on error."""
     if opener is None:
-        # Imported here: every dispatch loads this module, and only a refresh
-        # needs an HTTP client.
         from urllib.request import urlopen as opener
     path = cache_path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -370,7 +398,6 @@ def refresh(force=False, opener=None):
             return False
         marker.touch(mode=0o600)
         url, rows, seen = SOURCE, [], set()
-        # Default API response is unpaginated. Still honor bounded pagination.
         for _ in range(10):
             if url in seen or urlparse(url).netloc != "openrouter.ai" or not url.startswith("https://"):
                 raise PricingError("invalid catalog pagination")
@@ -400,9 +427,6 @@ def refresh(force=False, opener=None):
         os.close(fd)
 
 
-# Either set to "off" switches the session-start refresh off. `claude plugin
-# eval` passes a run only an allowlist and EVAL_* variables, and each run has a
-# fresh home with no catalog, so the eval cases need the prefixed spelling.
 REFRESH_OPT_OUT = ("LEOS_AGENT_PRICE_REFRESH", "EVAL_LEOS_AGENT_PRICE_REFRESH")
 
 

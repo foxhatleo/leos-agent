@@ -227,6 +227,20 @@ class TestFailsOpen(unittest.TestCase):
             self.assertEqual(result.stdout, "")
             self.assertNotIn("Traceback", result.stdout)
 
+    def test_breadcrumbs_sanitize_newlines_and_paths_and_cap_stdin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            oversized = json.dumps({"session_id": "s", "pad": "x" * (2 * 1024 * 1024 + 100)})
+            ok = emit(ROOT, {"LEOS_AGENT_HARNESS": "claude", "LEOS_AGENT_LOCAL_PATH": tmp}, stdin=oversized)
+            self.assertEqual(ok.returncode, 0)
+            self.assertTrue(ok.stdout.strip())
+
+            import emit_payload as ep
+            with unittest.mock.patch.dict(os.environ, {"LEOS_AGENT_LOCAL_PATH": tmp}):
+                ep._breadcrumb("bad\nline\r\t" + ("y" * 300))
+            log_text = (Path(tmp) / "emit-payload.log").read_text(encoding="utf-8")
+            self.assertEqual(len(log_text.splitlines()), 1)
+            self.assertLessEqual(len(log_text.strip()), 200)
+
 
 if __name__ == "__main__":
     unittest.main()

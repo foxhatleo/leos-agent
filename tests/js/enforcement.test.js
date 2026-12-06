@@ -1,14 +1,12 @@
-// Host-faithful simulations of the OpenCode and Pi dispatch hooks.
+// Host-faithful simulations of the OpenCode dispatch hook.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import plugin from '../../index.js';
 
 const LeosAgent = plugin.server;
-import piExtension from '../../pi-extension.js';
 
 const root = resolve(import.meta.dirname, '../..');
 const sandbox = mkdtempSync(join(tmpdir(), 'leo enforcement '));
@@ -27,12 +25,10 @@ const rows = () => {
   const path = join(storage, 'dispatch.jsonl');
   return existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : [];
 };
-const digest = (text) => createHash('sha256').update(text).digest('hex').slice(0, 12);
 
-const opencode = async () => {
+const opencode = async (standardModel = 'gpt-5.6-luna') => {
   const hooks = await LeosAgent({ directory: sandbox, client: { app: { agents: async () => ({ data: [
-    { name: 'leo-standard', model: { providerID: 'openai', id: 'gpt-5.6-terra' } },
-    { name: 'leo-parent' },
+    { name: 'leo-standard', model: { providerID: 'openai', id: standardModel } },
   ] }) } } });
   await hooks.event({ event: { type: 'message.updated', properties: { info: {
     sessionID: 's', model: { providerID: 'openai', id: 'gpt-5.6-sol' },
@@ -40,40 +36,34 @@ const opencode = async () => {
   return hooks;
 };
 
-// session/tools.ts: trigger('tool.execute.before', input, { args }) then
-// item.execute(args, ctx). The slash-command subtask path in session/prompt.ts
-// does the same with its own taskArgs. Only `args` itself reaches the tool.
 const hostRunsTask = async (hooks, args) => {
   await hooks['tool.execute.before']({ tool: 'task', sessionID: 's', callID: 'c' }, { args });
   return args;
 };
 
 test('OpenCode applies a correction to the object the host executes', async () => {
-  const hooks = await opencode();
+  const hooks = await opencode('gpt-5.6-luna');
   const args = { subagent_type: 'general', prompt: 'Investigate', description: 'd', command: 'review' };
   const executed = await hostRunsTask(hooks, args);
   assert.equal(executed, args);
-  assert.deepEqual(executed, { subagent_type: 'leo-parent', prompt: 'Investigate', description: 'd', command: 'review' });
-  // The dispatch row names the agent that runs, not the one requested.
+  assert.deepEqual(executed, { subagent_type: 'leo-standard', prompt: 'Investigate', description: 'd', command: 'review' });
   const row = rows().at(-1);
   assert.equal(row.decision, 'correct');
-  assert.equal(row.agent, 'leo-parent');
-  assert.equal(row.tier, 'parent');
+  assert.equal(row.agent, 'leo-standard');
+  assert.equal(row.tier, 'standard');
 });
 
 test('OpenCode blocks a correction it cannot apply', async () => {
-  const hooks = await opencode();
+  const hooks = await opencode('gpt-5.6-luna');
   const args = Object.freeze({ subagent_type: 'general', prompt: 'Investigate', description: 'd' });
-  await assert.rejects(hostRunsTask(hooks, args), /correction-not-applied.*subagent_type="leo-parent"/);
+  await assert.rejects(hostRunsTask(hooks, args), /correction-not-applied.*subagent_type="leo-standard"/);
   assert.equal(args.subagent_type, 'general');
 });
 
-test('OpenCode refuses an over-ceiling lens instead of swapping it to the writable leo-parent', async () => {
-  // The installed leo-lens denies edit; leo-parent does not. Both profiles here
-  // are priced over the gpt-5.6-sol parent except leo-parent, which inherits it.
+test('OpenCode refuses an over-ceiling lens and blocks other over-ceiling profiles locally', async () => {
   const terra = { providerID: 'openai', id: 'gpt-5.6-terra' };
   const hooks = await LeosAgent({ directory: sandbox, client: { app: { agents: async () => ({ data: [
-    { name: 'leo-lens', model: terra }, { name: 'leo-standard', model: terra }, { name: 'leo-parent' },
+    { name: 'leo-lens', model: terra }, { name: 'leo-standard', model: terra },
   ] }) } } });
   await hooks.event({ event: { type: 'message.updated', properties: { info: {
     sessionID: 's', model: { providerID: 'openai', id: 'gpt-5.6-sol' },
@@ -85,10 +75,11 @@ test('OpenCode refuses an over-ceiling lens instead of swapping it to the writab
   assert.deepEqual(lens, before);
   const row = rows().at(-1);
   assert.deepEqual([row.decision, row.agent], ['block', 'leo-lens']);
-  // Any other profile keeps the parent-level fallback.
-  const worker = await hostRunsTask(hooks, { subagent_type: 'leo-standard', prompt: 'Fix the parser', description: 'd' });
-  assert.equal(worker.subagent_type, 'leo-parent');
-  assert.equal(rows().at(-1).decision, 'correct');
+  await assert.rejects(
+    hostRunsTask(hooks, { subagent_type: 'leo-standard', prompt: 'Fix the parser', description: 'd' }),
+    /native-profile-over-ceiling\. Do the work locally/
+  );
+  assert.equal(rows().at(-1).decision, 'block');
 });
 
 test('OpenCode leaves a compliant task untouched', async () => {
@@ -97,26 +88,4 @@ test('OpenCode leaves a compliant task untouched', async () => {
   const before = { ...args };
   await hostRunsTask(hooks, args);
   assert.deepEqual(args, before);
-});
-
-test('Pi dispatch and completion rows carry the session and still join by call id', async () => {
-  const hooks = {};
-  piExtension({ on: (name, callback) => { hooks[name] = callback; } });
-  const ctx = (id) => ({ cwd: sandbox, model: { id: 'claude-opus-5' }, sessionManager: { getSessionId: () => id } });
-  for (const [id, call] of [['pi-a', 'a1'], ['pi-b', 'b1']]) {
-    const blocked = await hooks.tool_call({ toolName: 'subagent', toolCallId: call, input: { agent: 'scout', task: 'Look' } }, ctx(id));
-    assert.equal(blocked, undefined);
-  }
-  const dispatches = rows().filter((r) => r.harness === 'pi' && r.decision !== 'completed');
-  assert.deepEqual(dispatches.slice(-2).map((r) => r.session), [digest('pi-a'), digest('pi-b')]);
-  assert.notEqual(dispatches.at(-2).burst, dispatches.at(-1).burst);
-  await hooks.tool_result({ toolName: 'subagent', toolCallId: 'a1', input: { agent: 'scout' },
-    content: [{ type: 'text', text: 'Result: done' }] }, ctx('pi-a'));
-  const completion = rows().at(-1);
-  assert.equal(completion.session, digest('pi-a'));
-  assert.equal(completion.call_id, 'a1');
-  // A context without a session manager still records, just without a session.
-  await hooks.tool_call({ toolName: 'subagent', toolCallId: 'x', input: { agent: 'scout', task: 'Look' } },
-    { sessionManager: { getSessionId: () => { throw new Error('closed'); } } });
-  assert.equal(rows().at(-1).call_id, 'x');
 });

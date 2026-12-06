@@ -143,7 +143,7 @@ class TestRendering(RoutingCase):
             with self.subTest(harness=harness):
                 body = self.installer.payload_body(ROOT, harness, {})
                 self.assertNotIn(self.installer.ROUTING_OPEN, body)
-                self.assertIn("Never deliberately choose a child more expensive", body)
+                self.assertIn("Never pick a child pricier than the parent", body)
 
     def test_the_raw_rule_cursor_loads_names_no_other_harness_models(self):
         # Cursor reads rules/preferences.md unrendered; every other harness
@@ -157,13 +157,17 @@ class TestRendering(RoutingCase):
                     with self.subTest(harness=harness, model=name):
                         self.assertIsNone(re.search(r"(?i)\b" + re.escape(name) + r"\b", region))
 
-    def test_rendering_is_smaller_than_the_unrendered_file(self):
-        # Each machine stops carrying the other harnesses' model names. If this
-        # ever inverts, the config has started costing what it was meant to save.
-        raw = len(self.installer.payload_body(ROOT).encode("utf-8"))
+    def test_rendered_payload_stays_compact_and_harness_scoped(self):
+        # Rendered payloads stay lean and carry only the target harness's defaults.
         for harness in self.installer.HARNESSES:
             with self.subTest(harness=harness):
-                self.assertLess(len(self.installer.payload_body(ROOT, harness, {}).encode("utf-8")), raw)
+                body = self.installer.payload_body(ROOT, harness, {})
+                self.assertLessEqual(len(body.encode("utf-8")), 800)
+                for other_harness, tiers in self.installer.routing.DEFAULTS.items():
+                    if other_harness == harness:
+                        continue
+                    for model in tiers.values():
+                        self.assertNotIn(model, body)
 
     def test_configured_models_reach_the_stanza(self):
         config = {"cursor": {"cheap": {"model": "grok-code-fast-1", "effort": None}}}
