@@ -1503,6 +1503,15 @@ class TestStreamAWatcherFixes(HostCase):
             with contextlib.redirect_stdout(out):
                 self.w.main(["forget", "-C", str(git_dir), "3"])
             self.assertEqual(json.loads(out.getvalue())["heads"], {})
+        # Offline/logged-out state command falls back to local remote even when empty
+        empty_dir = Path(self.tmp.name) / "offline_repo"
+        empty_dir.mkdir()
+        with mock.patch.object(self.w.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, "https://github.com/o/new.git\n", "")), \
+             mock.patch.object(self.w, "gh", side_effect=self.w.GhError("offline")):
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                self.w.main(["state", "-C", str(empty_dir)])
+            self.assertEqual(json.loads(buf.getvalue())["heads"], {})
 
 
 if __name__ == "__main__":

@@ -282,10 +282,10 @@ def origins(line):
         elif local:
             proto = local.lower()
             if proto == "npm" and target:
-                if target[0].isdigit() or target[0] in "^~<>=*":
-                    target = ""
-                elif "@" in target[1:]:
+                if "@" in target[1:]:
                     target = target.rsplit("@", 1)[0]
+                elif target[0].isdigit() or target[0] in "^~<>=*":
+                    target = ""
             found.add(proto + ":" + target.lower() if target else proto + ":")
     return found
 

@@ -251,7 +251,7 @@ def resolve_repo(args):
 				return local
 			try:
 				return json.loads(gh(["repo", "view", "--json", "nameWithOwner"], args.directory))["nameWithOwner"]
-			except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+			except (GhError, OSError, ValueError, KeyError, subprocess.SubprocessError):
 				if args.mode == "state":
 					return local
 				raise

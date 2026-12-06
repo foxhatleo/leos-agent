@@ -1570,6 +1570,10 @@ class TestStreamAFixes(GitHubCase):
         patch = '@@ -1 +1 @@\n-  resolution: "lodash@npm:4.17.20"\n+  resolution: "lodash@npm:4.17.21"\n'
         self.assertEqual(ghreview.new_origins(patch), [])
         self.assertTrue(ghreview.exempt({"filename": "yarn.lock", "status": "modified", "patch": patch}))
+        # A digit-prefixed package alias must still flag a new npm origin.
+        alias_patch = '@@ -1 +1 @@\n-  resolution: "foo@npm:1.0.0"\n+  resolution: "foo@npm:2captcha@1.0.0"\n'
+        self.assertEqual(ghreview.new_origins(alias_patch), ["npm:2captcha"])
+        self.assertFalse(ghreview.exempt({"filename": "yarn.lock", "status": "modified", "patch": alias_patch}))
 
     def test_repo_re_rejects_dot_and_dotdot_segments(self):
         for bad in ("./repo", "../repo", "owner/.", "owner/.."):
