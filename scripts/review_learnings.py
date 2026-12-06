@@ -100,15 +100,22 @@ def staged_meta(comment, entry):
             "category": category, "pattern": pattern(entry.get("body"))}
 
 
+def _side_matches(row, comment):
+    row_side = row.get("side")
+    c_side = comment.get("side") or comment.get("original_side")
+    return not row_side or not c_side or row_side == c_side
+
+
 def classify(rows, submitted, identity):
     """[{action, severity, category, path, pattern}] for staged rows the user changed.
 
-    `rows` maps a staged comment's identity hash to its receipt row; `identity`
-    hashes a submitted comment the same way. Unchanged comments match by hash.
-    A changed one is paired with a submitted root comment on the same path at
-    the same line, or at the position GitHub gave it while pending (a pending
-    comment cannot be moved, so its anchor survives an edit), or with the only
-    unmatched one on that path when it alone is unmatched there.
+    `rows` maps a staged comment's identity key (`sha256` or `sha256#idx`) to
+    its receipt row; `identity` hashes a submitted comment the same way.
+    Unchanged comments match by hash. A changed one is paired with a submitted
+    root comment on the same path and side at the same line, or at the position
+    GitHub gave it while pending (a pending comment cannot be moved, so its
+    anchor survives an edit), or with the only unmatched one on that path when
+    it alone is unmatched there.
     """
     roots = [c for c in submitted if isinstance(c, dict) and not c.get("in_reply_to_id")]
     remaining = list(roots)
@@ -117,23 +124,43 @@ def classify(rows, submitted, identity):
         row = rows[key]
         if not isinstance(row, dict) or not isinstance(row.get("path"), str):
             continue
-        hit = next((c for c in remaining if identity(c) == key), None)
+        base_key = key.split("#", 1)[0]
+        hit = next((c for c in remaining if identity(c) == base_key), None)
         if hit is not None:
             remaining.remove(hit)
         else:
             changed.append(row)
-    events = []
-    for row in changed:
-        same_path = [c for c in remaining if c.get("path") == row["path"]]
+
+    matched = {}
+    unmatched = []
+    for idx, row in enumerate(changed):
+        same_path = [c for c in remaining if c.get("path") == row["path"] and _side_matches(row, c)]
         pick = next((c for c in same_path
                      if (row.get("line") is not None and row["line"] in (c.get("original_line"), c.get("line")))
                      or (row.get("position") is not None and row["position"] == c.get("original_position"))), None)
-        if pick is None and len(same_path) == 1 and sum(1 for r in changed if r["path"] == row["path"]) == 1:
+        if pick is not None:
+            remaining.remove(pick)
+            matched[idx] = pick
+        else:
+            unmatched.append((idx, row))
+
+    still_unmatched = [(idx, row) for idx, row in unmatched]
+    for idx, row in unmatched:
+        same_path = [c for c in remaining if c.get("path") == row["path"] and _side_matches(row, c)]
+        if (len(same_path) == 1
+                and sum(1 for _, r in still_unmatched
+                        if r["path"] == row["path"] and _side_matches(r, same_path[0])) == 1):
             pick = same_path[0]
+            remaining.remove(pick)
+            matched[idx] = pick
+            still_unmatched = [(i, r) for i, r in still_unmatched if i != idx]
+
+    events = []
+    for idx, row in enumerate(changed):
+        pick = matched.get(idx)
         if pick is None:
             action = "deleted"
         else:
-            remaining.remove(pick)
             now = text_severity(pick.get("body"))
             before = row.get("severity")
             action = ("downgraded" if before in RANK and now in RANK and RANK[now] < RANK[before]
@@ -193,6 +220,11 @@ def entry_id(key):
     return hashlib.sha256(json.dumps(key).encode()).hexdigest()[:12]
 
 
+def _date_rank(value):
+    s = str(value or "")
+    return -int(s.replace("-", "")) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s) else 0
+
+
 def record(repo, review_id, events, now=None):
     """Fold one submitted review's events into the file and mark it processed.
 
@@ -218,7 +250,8 @@ def record(repo, review_id, events, now=None):
             entry["count"] = int(entry.get("count") or 0) + 1
             entry["last_seen"] = day
             touched.append(key)
-        ranked = sorted(entries.values(), key=lambda e: (-int(e.get("count") or 0), str(e.get("last_seen")),
+        ranked = sorted(entries.values(), key=lambda e: (-int(e.get("count") or 0),
+                                                        _date_rank(e.get("last_seen")),
                                                         str(e.get("id"))))
         data["entries"] = ranked[:MAX_ENTRIES]
         data["processed"] = (data["processed"] + [review_id])[-MAX_PROCESSED:]

@@ -642,14 +642,16 @@ class FakeGitHub:
     path is `gh: Not Found (HTTP 404)` on stderr.
     """
 
-    def __init__(self, head, files, full_name="Owner/Repo", base="c" * 40, login="me"):
+    def __init__(self, head, files, full_name="Owner/Repo", base="c" * 40, login="me", visibility="public"):
         self.heads = [head]
         self.files = files
         self.full_name = full_name
         self.base = base
         self.login = login
+        self.visibility = visibility
         self.blobs = {}  # (sha, path) -> bytes
         self.dirs = {}   # (sha, path) -> [entry]
+        self.trees = {}  # sha -> {"tree": [...], "truncated": bool}
         self.reviews, self.comments, self.next_id = {}, {}, 100
         self.next_comment = 10_000
         # Submitted threads: {"id", "path", "line", "root_id" (REST id), "author", "body"}.
@@ -734,8 +736,14 @@ class FakeGitHub:
             return self.graphql(fields)
         sub = self.repo_path(route)
         if sub == "":
-            assert jq == ".full_name"
-            return self.full_name + "\n"
+            if jq == ".full_name":
+                return self.full_name + "\n"
+            if jq == ".visibility":
+                return self.visibility + "\n"
+            assert jq is None, jq
+            owner = self.full_name.split("/", 1)[0]
+            return json.dumps({"full_name": self.full_name, "visibility": self.visibility,
+                               "owner": {"login": owner}})
         if re.fullmatch(r"/pulls/\d+", sub):
             if jq == ".changed_files":
                 return "%d\n" % (self.changed_files if self.changed_files is not None else len(self.files))
@@ -755,6 +763,13 @@ class FakeGitHub:
             self.reviews.pop(rid)
             self.comments.pop(rid, None)
             return "{}"
+        match = re.fullmatch(r"/git/trees/([0-9a-f]{40})", sub)
+        if match:
+            sha = match.group(1)
+            if sha in self.trees:
+                return json.dumps(self.trees[sha])
+            entries = [{"path": path, "type": "blob"} for ref, path in self.blobs if ref == sha]
+            return json.dumps({"sha": sha, "tree": entries, "truncated": False})
         match = re.fullmatch(r"/contents/?(.*)", sub)
         if match:
             ref = dict(p.split("=", 1) for p in query.split("&") if p)["ref"]
@@ -1025,8 +1040,8 @@ class TestStageAgainstGitHub(GitHubCase):
             text_file("Cargo.lock", '@@ -3,3 +3,3 @@\n name = "serde"\n-version = "1.0.1"\n+version = "1.0.2"\n'
                                     ' source = "registry+https://github.com/rust-lang/crates.io-index"\n'),
             dict(text_file("bun.lockb", ""), patch=None)])
-        self.assertEqual(coverage["files_skipped_generated"], ["package-lock.json", "Cargo.lock", "bun.lockb"])
-        self.assertEqual(coverage["unreviewed"], ["web/package-lock.json", "api/package-lock.json"])
+        self.assertEqual(coverage["files_skipped_generated"], ["package-lock.json", "Cargo.lock"])
+        self.assertEqual(coverage["unreviewed"], ["web/package-lock.json", "api/package-lock.json", "bun.lockb"])
 
     def test_the_base_gitattributes_still_decides_for_added_files(self):
         coverage = self.coverage_of([text_file("a.py", "@@ -1 +1 @@\n-x\n+y"),
@@ -1535,6 +1550,172 @@ class TestVerdictRecordForWatcher(unittest.TestCase):
                        {"verdict": "ready-to-merge", "coverage_complete": False}, None, []):
             with self.subTest(record=record):
                 self.assertFalse(ghreview.full_coverage(record))
+
+
+class TestStreamAFixes(GitHubCase):
+    def test_shorthand_lockfile_origins_are_detected_even_when_base_uses_same_scheme(self):
+        for proto, base_ref, new_ref in (
+            ("github", "github:good/pkg#111", "github:evil/pkg#222"),
+            ("gitlab", "gitlab:good/pkg", "gitlab:evil/pkg"),
+            ("bitbucket", "bitbucket:good/pkg", "bitbucket:evil/pkg"),
+            ("git", "git:good/pkg", "git:evil/pkg"),
+            ("npm", "npm:good-pkg@1.0.0", "npm:evil-pkg@1.0.0"),
+        ):
+            with self.subTest(proto=proto):
+                patch = "@@ -1 +1 @@\n-%s\n+%s\n" % (base_ref, new_ref)
+                self.assertTrue(ghreview.new_origins(patch))
+                self.assertFalse(ghreview.exempt({"filename": "package-lock.json", "status": "modified", "patch": patch}))
+
+    def test_repo_re_rejects_dot_and_dotdot_segments(self):
+        for bad in ("./repo", "../repo", "owner/.", "owner/.."):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    ghreview.canonical_repo(bad)
+
+    def test_glob_regex_ignores_malformed_character_class(self):
+        rules = ghreview.attribute_rules("[z-a] linguist-generated\n*.snap linguist-generated\n")
+        self.assertTrue(ghreview.is_generated("a.snap", rules))
+
+    def test_pending_review_with_null_user_does_not_crash(self):
+        fake = self.github(self.H1, [])
+        fake.reviews[1] = {"id": 1, "node_id": "R1", "state": "PENDING", "user": None, "body": ""}
+        self.assertIsNone(ghreview.pending_review("Owner/Repo", 1))
+
+    def test_resolve_thread_rejects_non_object_evidence(self):
+        fake = self.github(self.H1, [])
+        fake.threads = [{"id": "PRRT_1", "path": "a.py", "line": 2, "root_id": 555, "author": "me", "body": "x"}]
+        ev = Path(self.tmp.name) / "ev.json"
+        ev.write_text('["not", "an", "object"]')
+        code, _, err = self.main("resolve-thread", "-R", "Owner/Repo", "-n", "1",
+                                 "--thread-id", "PRRT_1", "--commit", self.H1, "--evidence-file", str(ev))
+        self.assertEqual(code, 2)
+        self.assertIn("evidence", err)
+
+    def test_duplicate_comment_bodies_keep_distinct_anchors_learn_and_refusal(self):
+        files = [text_file("a.py", "@@ -1,1 +1,4 @@\n ctx\n+one\n+two\n+three")]
+        fake = self.github(self.H1, files)
+        comments = [
+            {"path": "a.py", "line": 2, "side": "RIGHT", "body": "remove unused import",
+             "severity": "minor", "category": "cleanup"},
+            {"path": "a.py", "line": 4, "side": "RIGHT", "body": "remove unused import",
+             "severity": "major", "category": "correctness"},
+        ]
+        code, report, err = self.stage("Owner/Repo", {"verdict": "neutral", "reviewed": ["a.py"],
+                                                      "comments": comments}, self.H1)
+        self.assertEqual(code, 0, err)
+        rid = report["review_id"]
+        receipt = ghreview.read_receipt("Owner/Repo", 1, rid)
+        self.assertEqual(len(receipt["anchors"]), 2)
+        self.assertEqual(len(receipt["learn"]), 2)
+        # Restoring preserves both distinct line anchors and learn rows
+        fake.failures.append((lambda args: "POST" in args, "gh: Validation Failed (HTTP 422)\n"))
+        code, _, _ = self.stage("Owner/Repo", {"verdict": "neutral", "reviewed": ["a.py"],
+                                               "comments": [{"path": "a.py", "line": 3, "body": "new"}]},
+                                self.H1, "--replace-pending")
+        self.assertEqual(code, 1)
+        restored_lines = sorted(c["line"] for c in fake.posted[-1]["comments"])
+        self.assertEqual(restored_lines, [2, 4])
+        new_rid = max(fake.reviews)
+        self.assertEqual(len(ghreview.read_receipt("Owner/Repo", 1, new_rid)["learn"]), 2)
+        # Deleting one duplicate still reports changed_paths via Counter multiset diff
+        fake.comments[new_rid] = fake.comments[new_rid][:1]
+        _, refusal = ghreview.pending_snapshot("Owner/Repo", 1)
+        self.assertEqual(refusal["changed_paths"], ["a.py"])
+
+    def test_restore_anchor_handles_file_level_comments_without_null_line_or_position(self):
+        restored = ghreview.restore_anchor({"path": "a.py", "body": "file note", "line": None,
+                                            "position": None, "subject_type": "file"})
+        self.assertEqual(restored, {"path": "a.py", "body": "file note", "subject_type": "file"})
+        self.assertNotIn("line", restored)
+        self.assertNotIn("position", restored)
+
+    def test_canonical_repo_cache_works_after_repo_rename(self):
+        with mock.patch.object(ghreview, "gh", return_value="NewOwner/NewRepo\n") as api:
+            self.assertEqual(ghreview.canonical_repo("oldowner/oldrepo"), "NewOwner/NewRepo")
+            self.assertEqual(ghreview.canonical_repo("oldowner/oldrepo"), "NewOwner/NewRepo")
+        self.assertEqual(api.call_count, 1)
+
+    def test_pinned_files_cache_key_includes_base_sha(self):
+        files = [text_file("a.py", "@@ -1 +1 @@\n-x\n+y")]
+        fake = self.github(self.H1, files, base="c" * 40)
+        self.assertEqual(self.main("extract", "-R", "Owner/Repo", "-n", "1", "--commit", self.H1, "a.py")[0], 0)
+        self.assertEqual(self.main("extract", "-R", "Owner/Repo", "-n", "1", "--commit", self.H1, "a.py")[0], 0)
+        self.assertEqual(sum(1 for c in fake.calls if "/files?" in c["args"][1]), 1)
+        fake.base = "d" * 40
+        self.assertEqual(self.main("extract", "-R", "Owner/Repo", "-n", "1", "--commit", self.H1, "a.py")[0], 0)
+        self.assertEqual(sum(1 for c in fake.calls if "/files?" in c["args"][1]), 2)
+
+    def test_show_uses_sha_cache_sanitizes_submodule_and_avoids_zero_byte_double_fetch(self):
+        fake = self.github(self.H1, [])
+        fake.blobs[(self.H1, "empty.py")] = b""
+        fake.blobs[(self.H1, "sub/file.py")] = b"alpha\nbeta\n"
+        # 0-byte file uses inline empty base64 content without raw media fetch
+        code, out, err = self.main("show", "-R", "Owner/Repo", "-n", "1", "--commit", self.H1, "empty.py")
+        self.assertEqual(code, 0, err)
+        self.assertIn("(0 lines)", out)
+        self.assertFalse(any(any("raw" in a for a in c["args"]) for c in fake.calls))
+        # Second show of same SHA path hits 7-day cache (0 new gh calls)
+        self.main("show", "-R", "Owner/Repo", "-n", "1", "--commit", self.H1, "sub/file.py")
+        calls_after_first = len(fake.calls)
+        code, out, err = self.main("show", "-R", "Owner/Repo", "-n", "1", "--commit", self.H1,
+                                   "sub/file.py", "--lines", "2:2")
+        self.assertEqual(code, 0, err)
+        self.assertIn("     2\tbeta", out)
+        self.assertEqual(len(fake.calls), calls_after_first)
+        # Submodule path and submodule_git_url are sanitized
+        with mock.patch.object(ghreview, "contents", return_value={
+            "type": "submodule", "sha": "abc\x1b[31m", "submodule_git_url": "https://evil\n\x1b[2J.git"}):
+            code, out, err = self.main("show", "-R", "Owner/Repo", "-n", "1", "--commit", self.H1, "vendor\nmod")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("\x1b", out)
+        self.assertEqual(len(out.strip().splitlines()), 1)
+
+    def test_stage_enforces_65536_body_cap_after_notes_indentation_expansion(self):
+        files = [text_file("a.py", "@@ -1 +1 @@\n-x\n+y")]
+        self.github(self.H1, files)
+        # 2000 newlines inside 4000-char notes expand with 2-space indent (+4000 chars)
+        big_notes = ["\n".join(["x"] * 1999)]  # 3999 chars -> ~7997 rendered chars
+        carried = [{"path": "a.py", "line": 900 + i, "body": "c" * 2000} for i in range(30)]
+        code, report, err = self.stage("Owner/Repo", {"verdict": "neutral", "reviewed": ["a.py"],
+                                                      "comments": carried, "notes": big_notes},
+                                       self.H1, "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertLessEqual(len(report["body"]), ghreview.GITHUB_MAX_BODY_CHARS)
+
+    def test_cmd_pending_caches_login_and_reviews_within_one_invocation(self):
+        fake = self.github(self.H1, [])
+        code, _, err = self.main("pending", "-R", "Owner/Repo", "-n", "1")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sum(1 for c in fake.calls if c["args"][:2] == ["api", "user"]), 1)
+        self.assertEqual(sum(1 for c in fake.calls if "/reviews?" in c["args"][1]), 1)
+
+    def test_cmd_verdict_and_delta_report_unlisted_beyond_listing_cap(self):
+        files = [text_file("f%d.py" % n, "@@ -1 +1 @@\n-x\n+y") for n in range(3)]
+        with mock.patch.object(ghreview, "LISTING_CAP", 3):
+            fake = self.github(self.H1, files)
+            self.stage("Owner/Repo", {"verdict": "neutral", "reviewed": [f["filename"] for f in files],
+                                      "notes": ["capped"]}, self.H1)
+            fake.changed_files = 5
+            code, out, err = self.main("verdict", "-R", "Owner/Repo", "-n", "1", "--commit", self.H1)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["unlisted"], 2)
+            code, out, err = self.main("delta", "-R", "Owner/Repo", "-n", "1", "--commit", self.H1, "--since", self.H1)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["unlisted"], 2)
+
+    def test_repo_rules_fetches_base_rule_files_in_one_tree_lookup(self):
+        files = [text_file("packages/app/src/main.py", "@@ -1 +1 @@\n-x\n+y")]
+        fake = self.github(self.H1, files, base="c" * 40)
+        fake.blobs[(fake.base, "AGENTS.md")] = b"root agents rule\n"
+        fake.blobs[(fake.base, "packages/app/CLAUDE.md")] = b"app rule\x1b[31m\n"
+        fake.blobs[(self.H1, "REVIEW.md")] = b"head-only rule must be ignored\n"
+        code, out, err = self.main("repo-rules", "-R", "Owner/Repo", "-n", "1", "--commit", self.H1)
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["base"], fake.base)
+        self.assertEqual([f["path"] for f in payload["files"]], ["AGENTS.md", "packages/app/CLAUDE.md"])
+        self.assertIn("\\x1b[31m", payload["files"][1]["content"])
+        self.assertEqual(sum(1 for c in fake.calls if "/git/trees/" in c["args"][1]), 1)
 
 
 if __name__ == "__main__":

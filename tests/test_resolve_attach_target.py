@@ -36,9 +36,11 @@ if args[:2] == ["repo", "view"]:
     print(state["repo"])
     sys.exit(0)
 if args[:2] == ["pr", "list"]:
-    head, search = option("--head"), option("--search")
+    head, search, limit = option("--head"), option("--search"), option("--limit")
     rows = [p for p in state["prs"] if (head is None or p["headRefName"] == head)
             and (search is None or search.upper() in (p["title"] + " " + p["headRefName"]).upper())]
+    if limit is not None:
+        rows = rows[:int(limit)]
     print(json.dumps([project(p) for p in rows]))
     sys.exit(0)
 if args[:2] == ["pr", "view"]:
@@ -139,19 +141,60 @@ class AttachTarget(unittest.TestCase):
         self.assertEqual((code, out["workdir_kind"], out["rtk_bypass"]), (0, "checkout", True))
         self.assertIsNone(rtk_rewrite(out["attach_command"]))
 
+    def test_ticket_matching_respects_boundaries(self):
+        prs = [
+            pr(10, "leo", False, head="fix/ABC-120-other", title="ABC-120 other"),
+            pr(11, "leo", False, head="fix/XABC-12-other", title="XABC-12 other"),
+            pr(12, "leo", False, head="fix/ABC-12_ok", title="Fix ABC-12 issue"),
+        ]
+        self.git("branch", "fix/ABC-120-other")
+        self.git("branch", "fix/XABC-12-other")
+        self.git("branch", "fix/ABC-12_ok")
+        code, out = self.resolve("ABC-12", "leo/repo", prs)
+        self.assertEqual((code, out["status"], out["pr_number"]), (0, "ok", 12))
+
+    def test_pr_url_accepts_valid_suffixes_and_rejects_dot_segments(self):
+        for suffix in ("", "/", "/files", "/commits", "#discussion_r1", "/files#diff-abc"):
+            url = f"https://github.com/leo/repo/pull/3{suffix}"
+            self.assertIsNotNone(resolver.PR_URL_RE.fullmatch(url), url)
+        self.assertFalse(resolver.is_safe_pr_url("https://github.com/leo/repo/pull/3/files"))
+        self.assertFalse(resolver.is_safe_pr_url("https://github.com/../repo/pull/3"))
+        code, out = self.resolve("https://github.com/leo/repo/pull/3/files#diff-1", "leo/repo",
+                                 [pr(3, "leo", False, title="Bad\x1b[31m\ntitle\u202e")])
+        self.assertEqual((code, out["pr_number"]), (0, 3))
+        self.assertEqual(out["pr_title"], "Bad title")
+
+    def test_more_than_twenty_fork_prs_do_not_hide_own_pr(self):
+        prs = [pr(100 + i, f"fork{i}", True) for i in range(25)] + [pr(7, "leo", False)]
+        code, out = self.resolve("feature-x", "leo/repo", prs)
+        self.assertEqual((code, out["pr_number"]), (0, 7))
+
+    def test_branch_exists_remote_uses_push_remote_and_refs_heads(self):
+        fork_remote = Path(self.tmp.name) / "fork.git"
+        self.git("init", "-q", "--bare", str(fork_remote), cwd=self.tmp.name)
+        self.git("remote", "add", "fork", str(fork_remote))
+        self.git("push", "-q", "fork", "feature-x:refs/heads/only-on-fork")
+        self.git("config", "branch.only-on-fork.pushRemote", "fork")
+        old_cwd = os.getcwd()
+        os.chdir(str(self.repo))
+        try:
+            self.assertTrue(resolver.branch_exists_remote("only-on-fork"))
+            self.assertFalse(resolver.branch_exists_remote("feature*"))
+        finally:
+            os.chdir(old_cwd)
+
 
 ENV_PREFIX = re.compile(r"""^(?:env\s+|[A-Z_][A-Z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;]+)\s+)+""")
 
 
 def rtk_rewrite(command):
-    """rtk's Claude hook, reduced to the rule that matters here: split on `;`,
-    strip the env prefix, skip a segment whose prefix holds RTK_DISABLED=, and
-    turn `gh pr ...` (without --json) into `rtk gh pr ...`, which runs the
-    real gh. Returns the rewritten command, or None when nothing changes.
-    A leading backslash (alias suppression) is assumed not to stop it: the
-    opt-out, not the spelling, is what keeps the stub safe."""
+    """rtk's Claude hook, reduced to the rule that matters here: split on `;`
+    and `&&`, strip the env prefix, skip a segment whose prefix holds
+    RTK_DISABLED=, and turn `gh pr ...` (without --json) into `rtk gh pr ...`,
+    which runs the real gh. Returns the rewritten command, or None when nothing
+    changes."""
     segments, changed = [], False
-    for segment in command.split(";"):
+    for segment in re.split(r";|&&", command):
         body = segment.strip()
         match = ENV_PREFIX.match(body)
         prefix, rest = (match.group(0), body[match.end():]) if match else ("", body)
@@ -164,11 +207,14 @@ def rtk_rewrite(command):
 
 
 class AttachCommand(unittest.TestCase):
-    def test_rtk_would_turn_the_stub_into_a_real_pr_create_without_the_opt_out(self):
-        plain = resolver.build_attach_command("/w", "https://github.com/o/r/pull/1", "main", "b")
-        self.assertIn("rtk gh pr create --draft", rtk_rewrite(plain))
-        guarded = resolver.build_attach_command("/w", "https://github.com/o/r/pull/1", "main", "b", rtk=True)
-        self.assertIsNone(rtk_rewrite(guarded))
+    def test_rtk_opt_out_is_unconditional_in_build_attach_command(self):
+        cmd = resolver.build_attach_command("/w", "https://github.com/o/r/pull/1", "main", "b")
+        self.assertIn("RTK_DISABLED=1", cmd)
+        self.assertIn("cd /w &&", cmd)
+        self.assertIsNone(rtk_rewrite(cmd))
+        # Without RTK_DISABLED=1, rtk would rewrite the stub into a real gh pr create.
+        unguarded = cmd.replace("RTK_DISABLED=1 ", "")
+        self.assertIn("rtk gh pr create --draft", rtk_rewrite(unguarded))
 
     def test_the_opt_out_still_runs_the_stub_and_prints_only_the_url(self):
         """bash keeps prefix assignments in scope for a function call, so the
@@ -219,6 +265,14 @@ class Ownership(unittest.TestCase):
     def test_identifiers_with_a_trailing_newline_or_unicode_digits_are_not_numbers(self):
         self.assertIsNone(resolver.PR_NUM_RE.fullmatch("12\n"))
         self.assertIsNone(resolver.PR_NUM_RE.fullmatch("١٢"))
+
+    def test_cd_failure_in_attach_command_aborts_before_stub(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = os.path.join(tmp, "missing-dir")
+            cmd = resolver.build_attach_command(missing, "https://github.com/o/r/pull/1", "main", "b")
+            result = subprocess.run(["/bin/bash", "-c", cmd], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
 
 
 if __name__ == "__main__":

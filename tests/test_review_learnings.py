@@ -83,6 +83,46 @@ class TestClassify(unittest.TestCase):
             rows, [submitted("a.py", 3, "first, reworded"), submitted("a.py", 3, "a reply", reply_to=5)], identity)
         self.assertEqual(sorted(e["action"] for e in events), ["deleted", "rewritten"])
 
+    def test_side_mismatch_prevents_false_edit_pairing(self):
+        staged = {"path": "a.py", "line": 3, "side": "LEFT", "body": "old bug", "in_reply_to_id": None}
+        rows = {identity(staged): {"path": "a.py", "line": 3, "side": "LEFT", "severity": "major",
+                                   "category": "c", "pattern": "p"}}
+        other_side = {"path": "a.py", "line": 3, "original_line": 3, "side": "RIGHT",
+                      "body": "new right comment", "in_reply_to_id": None}
+        events = review_learnings.classify(rows, [other_side], identity)
+        self.assertEqual([e["action"] for e in events], ["deleted"])
+
+    def test_single_unmatched_fallback_tracks_remaining_rows_and_duplicate_keys(self):
+        # Two rows on a.py: first matches by line, second moved line -> pairs by 1-to-1 fallback.
+        a = {"path": "a.py", "line": 3, "side": "RIGHT", "body": "same", "in_reply_to_id": None}
+        b = {"path": "a.py", "line": 9, "side": "RIGHT", "body": "same", "in_reply_to_id": None}
+        rows = {
+            identity(a): row("a.py", 3, "major", pattern="first"),
+            identity(b) + "#1": row("a.py", 9, "major", pattern="second"),
+        }
+        sub = [
+            {"path": "a.py", "line": 3, "original_line": 3, "side": "RIGHT", "body": "reworded 1", "in_reply_to_id": None},
+            {"path": "a.py", "line": 20, "original_line": 20, "side": "RIGHT", "body": "nit: moved", "in_reply_to_id": None},
+        ]
+        events = review_learnings.classify(rows, sub, identity)
+        self.assertEqual(sorted(e["action"] for e in events), ["downgraded", "rewritten"])
+
+
+class TestRankingRetention(GitHubCase):
+    def test_newest_last_seen_wins_when_counts_tie_at_max_entries(self):
+        old_day = 1700000000  # 2023-11-14
+        new_day = 1790000000  # 2026-09-21
+        old_events = [{"action": "deleted", "severity": "minor", "category": "style",
+                       "path": f"old_{i}.py", "pattern": f"old {i}"}
+                      for i in range(review_learnings.MAX_ENTRIES)]
+        review_learnings.record("Owner/Repo", 1, old_events, now=old_day)
+        new_event = [{"action": "deleted", "severity": "minor", "category": "style",
+                      "path": "brand_new.py", "pattern": "brand new"}]
+        [new_id] = review_learnings.record("Owner/Repo", 2, new_event, now=new_day)
+        entries = review_learnings.load("Owner/Repo")["entries"]
+        self.assertEqual(len(entries), review_learnings.MAX_ENTRIES)
+        self.assertIn(new_id, [e["id"] for e in entries])
+
 
 class TestStoredShape(unittest.TestCase):
     def test_pattern_keeps_the_shape_of_a_finding_and_drops_code_numbers_links_and_controls(self):

@@ -184,6 +184,8 @@ class FakeGitHub:
         jq = args[args.index("--jq") + 1]
         if jq == ".head.sha":
             return pr["head"] + "\n"
+        if jq == ".base.sha":
+            return "9" * 40 + "\n"
         if jq == "[.state, .closed_at]":
             return json.dumps([pr["state"], pr["closed_at"]])
         raise AssertionError("unhandled gh call %r" % (args,))
@@ -794,9 +796,8 @@ class TestBlock(WatcherStateCase):
     def test_forget_clears_a_block(self):
         token = self.w.claim_review("o/r", 1, self.HEAD, 0)
         self.w.block_head("o/r", 1, self.HEAD, "draft refused", token, 0)
-        with mock.patch.object(self.w, "identity", return_value=("o/r", "leo")), \
-             contextlib.redirect_stdout(io.StringIO()):
-            self.w.main(["forget", "1"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.w.main(["forget", "-R", "o/r", "1"])
         self.assertIsNotNone(self.w.claim_review("o/r", 1, self.HEAD, 10))
 
     def test_the_documented_cli_parks_and_releases_a_head(self):
@@ -805,8 +806,8 @@ class TestBlock(WatcherStateCase):
              contextlib.redirect_stdout(io.StringIO()) as out:
             self.w.main(["block", "-C", ".", "1", "--head", self.HEAD,
                          "--reason", "draft refused; keep or discard?", "--claim", token])
-            self.w.main(["state"])
-            self.w.main(["unblock", "1"])
+            self.w.main(["state", "-R", "o/r"])
+            self.w.main(["unblock", "-R", "o/r", "1"])
         printed = [json.loads(chunk) for chunk in out.getvalue().replace("}\n{", "}\0{").split("\0")]
         self.assertEqual(printed[1]["blocked"]["1"]["reason"], "draft refused; keep or discard?")
         self.assertEqual(printed[2]["blocked"], {})
@@ -951,6 +952,8 @@ class HostCase(unittest.TestCase):
         self.w = load_watcher()
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        self.repo_dir = Path(self.tmp.name) / "repo"
+        self.repo_dir.mkdir()
         self.state = Path(self.tmp.name) / "state.json"
         self.github = FakeGitHub(self.w.GhError)
         # ghreview's SHA-addressed cache lives under the data root; keep it here.
@@ -985,7 +988,7 @@ class HostCase(unittest.TestCase):
         self.w.time = types.SimpleNamespace(time=lambda: now[0], sleep=sleep)
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             with self.assertRaises(KeyboardInterrupt):
-                self.w.monitor(types.SimpleNamespace(directory=".", settle=settle, interval=interval))
+                self.w.monitor(types.SimpleNamespace(directory=str(self.repo_dir), settle=settle, interval=interval))
         return out.getvalue().splitlines(), err.getvalue().splitlines()
 
     def report(self, number, head, **overrides):
@@ -994,8 +997,11 @@ class HostCase(unittest.TestCase):
         return str(path)
 
     def cli(self, *argv):
+        argv = list(argv)
+        if argv and argv[0] != "monitor" and "-C" not in argv and "--directory" not in argv:
+            argv = [argv[0], "-C", str(self.repo_dir), *argv[1:]]
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            self.w.main(list(argv))
+            self.w.main(argv)
         return out.getvalue()
 
     def manual_stage(self, number, head, verdict="ready-to-merge", reviewed=("a.py", "gone.py"), since=None):
@@ -1399,6 +1405,89 @@ class TestPruning(HostCase):
         out, _ = self.drive(1)
         self.assertEqual([parse(line)["pr"] for line in out], [1])
         self.assertIn("99", self.w.load_entry("o/r")["heads"])
+        # Subsequent prune ticks do not keep re-querying the 404 PR forever
+        calls_before = len(self.github.calls)
+        self.w.prune_closed("o/r", str(self.repo_dir), self.NOW, {1}, 0)
+        self.assertEqual(len(self.github.calls), calls_before)
+
+    def test_prune_bails_out_on_rate_limit_or_timeout(self):
+        for number in (1, 2, 3):
+            self.w.record("o/r", number, H1)
+        calls = []
+
+        def fake_pr_closed(repo, number, cwd):
+            calls.append(number)
+            if number == 2:
+                raise self.w.GhError("HTTP 429: API rate limit exceeded")
+            return self.NOW - 40 * self.DAY
+
+        with mock.patch.object(self.w, "pr_closed_at", side_effect=fake_pr_closed), \
+             contextlib.redirect_stderr(io.StringIO()):
+            stale, after = self.w.prune_closed("o/r", str(self.repo_dir), self.NOW, (), 0)
+        self.assertEqual(calls, [1, 2])
+        self.assertEqual(stale, [1])
+        self.assertEqual(after, 1)
+
+
+class TestStreamAWatcherFixes(HostCase):
+    def test_carry_ready_refuses_to_carry_past_listing_cap(self):
+        self.github.add(1, H1)
+        self.manual_stage(1, H1)
+        self.github.push(1, H2)
+        with mock.patch.object(self.w.ghreview, "LISTING_CAP", 2), \
+             mock.patch.object(self.w, "gh", return_value="5\n"):
+            with mock.patch.object(self.w, "pr_files", return_value=files_at(H2)):
+                self.assertIsNone(self.w.carry_ready("o/r", 1, H2, str(self.repo_dir)))
+
+    def test_known_heads_prefers_newer_manual_verdict_over_stale_watcher_head(self):
+        entry = {
+            "heads": {"1": H1},
+            "verdicts": {"1": {"verdict": "ready-to-merge", "head": H2, "coverage_complete": True}},
+        }
+        self.assertEqual(self.w.known_heads(entry), {1: H2})
+
+    def test_record_requires_claim_when_active_claim_exists(self):
+        self.github.add(1, H1)
+        self.w.claim_review("o/r", 1, H1, 0)
+        with self.assertRaisesRegex(ValueError, "--claim is required"):
+            self.w.record("o/r", 1, H1, claim_token=None, result=stage_report())
+
+    def test_graphql_pagination_and_null_nodes_do_not_crash(self):
+        first = {"nodes": [None, {"id": "PR_1", "number": 1, "title": "t", "isDraft": False,
+                                  "url": "u", "headRefOid": H1,
+                                  "reviewRequests": {"nodes": [None, {"requestedReviewer": {"__typename": "User", "login": "leo"}}],
+                                                     "pageInfo": {"hasNextPage": False, "endCursor": None}},
+                                  "latestReviews": {"nodes": [None], "pageInfo": {"hasNextPage": False, "endCursor": None}}}],
+                 "pageInfo": {"hasNextPage": False, "endCursor": None}}
+        with mock.patch.object(self.w, "identity", return_value=("o/r", "leo")), \
+             mock.patch.object(self.w, "graphql", return_value={"search": first}):
+            _, _, matches = self.w.discover(str(self.repo_dir))
+        self.assertEqual([m["number"] for m in matches], [1])
+
+    def test_completion_refusal_rejects_bool_staged_and_templated_override(self):
+        report = stage_report(verdict="neutral", staged=True, carried=0, notes=0)
+        self.assertIn("neutral needs", self.w.completion_refusal(report, "o/r", 1, H1))
+        prior = {"verdict": "ready-to-merge", "head": H1, "diff": "d1"}
+        self.assertIn("template", self.w.downgrade_refusal(prior, stage_report(verdict="neutral", verdict_override="TODO")))
+
+    def test_local_commands_skip_gh_api_when_repo_flag_or_git_remote_suffices(self):
+        self.w.record("o/r", 1, H1)
+        with mock.patch.object(self.w, "gh", side_effect=AssertionError("must not call gh")):
+            out = self.cli("state", "-R", "o/r")
+            self.assertEqual(json.loads(out)["heads"], {"1": H1})
+            out = self.cli("forget", "-R", "o/r", "1")
+            self.assertEqual(json.loads(out)["heads"], {})
+        # Local git remote also avoids gh calls
+        git_dir = Path(self.tmp.name) / "git_repo"
+        git_dir.mkdir()
+        self.w.record("o/r", 2, H1)
+        with mock.patch.object(self.w.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, "https://github.com/o/r.git\n", "")), \
+             mock.patch.object(self.w, "gh", side_effect=AssertionError("must not call gh")):
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                self.w.main(["state", "-C", str(git_dir)])
+            self.assertEqual(json.loads(buf.getvalue())["heads"], {"2": H1})
+        self.assertIsNone(self.w.canonical_repo("../r", str(self.repo_dir)))
 
 
 if __name__ == "__main__":

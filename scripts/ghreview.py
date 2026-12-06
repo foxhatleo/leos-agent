@@ -96,6 +96,8 @@ to discard them anyway.
 """
 import argparse
 import base64
+from collections import Counter
+import contextlib
 import json
 import re
 import subprocess
@@ -132,10 +134,11 @@ GENERATED_PATTERNS = LOCKFILE_PATTERNS + [
 # generated-looking name is read like any other file.
 NAME_EXEMPT_STATUSES = ("modified", "changed", "removed")
 # Where a lockfile fetches packages from: scheme://host, scp-style hosts
-# (user@host:path), and local or patch protocols.
+# (user@host:path), and local or shorthand protocols.
 ORIGIN_RE = re.compile(r"\b([a-z][a-z0-9+.-]*)://(?:[^/\s\"'@]*@)?([^/\s\"'<>,;)\]}?#]+)"
                        r"|\b[a-z0-9_.-]+@([a-z0-9.-]+\.[a-z]{2,}):(?!//)"
-                       r"|\b(file|link|portal|patch):(?!//)", re.IGNORECASE)
+                       r"|\b(file|link|portal|patch|github|gitlab|bitbucket|git|npm):(?!//)([^\s\"'<>,;)\]}?#]*)",
+                       re.IGNORECASE)
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 GH_TIMEOUT = 30
@@ -169,6 +172,7 @@ MAX_STAGE_COMMENTS = 50
 # whole reason the body is the right carrier and a public PR comment is not.
 # GitHub caps a review body at 65536 characters; leave room for a preamble.
 MAX_BODY_CHARS = 60000
+GITHUB_MAX_BODY_CHARS = 65536
 
 
 def _mark(body):
@@ -240,9 +244,15 @@ def unlisted_count(repo, pr, files):
     for the extra call."""
     if len(files) < LISTING_CAP:
         return 0
-    total = gh(["api", f"repos/{repo}/pulls/{pr}", "--jq", ".changed_files"]).strip()
-    if not total.isdigit():
-        raise ValueError("GitHub returned no changed_files count for a %d-file listing" % len(files))
+    key = ("changed_files", repo, int(pr))
+    if _INV_CACHE is not None and key in _INV_CACHE:
+        total = _INV_CACHE[key]
+    else:
+        total = gh(["api", f"repos/{repo}/pulls/{pr}", "--jq", ".changed_files"]).strip()
+        if not total.isdigit():
+            raise ValueError("GitHub returned no changed_files count for a %d-file listing" % len(files))
+        if _INV_CACHE is not None:
+            _INV_CACHE[key] = total
     return max(0, int(total) - len(files))
 
 
@@ -264,13 +274,16 @@ def is_generated(path, rules=None):
 def origins(line):
     """The package origins one lockfile line names, lowercased."""
     found = set()
-    for scheme, host, scp, local in ORIGIN_RE.findall(line):
+    for scheme, host, scp, local, target in ORIGIN_RE.findall(line):
         if host:
             found.add("%s://%s" % (scheme.lower(), host.lower()))
         elif scp:
             found.add("ssh://%s" % scp.lower())
         elif local:
-            found.add(local.lower() + ":")
+            proto = local.lower()
+            if proto == "npm" and target and "@" in target[1:]:
+                target = target.rsplit("@", 1)[0]
+            found.add(proto + ":" + target.lower() if target else proto + ":")
     return found
 
 
@@ -292,9 +305,9 @@ def exempt(f, rules=None):
 
     The base branch's .gitattributes decides first, either way. Otherwise a
     generated-looking name exempts only a file the PR modifies or removes, and
-    a lockfile edit only while no added line names a new origin. A lockfile
-    GitHub sends no patch for (binary, or too large) has no changed line to
-    judge and keeps its exemption.
+    a lockfile edit only while its patch is readable and no added line names a
+    new origin. A lockfile GitHub sends no patch for (binary, or too large) is
+    not auto-exempted.
     """
     path = f.get("filename") or ""
     marked = linguist_generated(path, rules or [])
@@ -305,6 +318,8 @@ def exempt(f, rules=None):
     if f.get("status") not in NAME_EXEMPT_STATUSES:
         return False
     if f.get("status") != "removed" and any(re.search(p, path) for p in LOCKFILE_PATTERNS):
+        if not f.get("patch"):
+            return False
         return not new_origins(f.get("patch"))
     return True
 
@@ -348,7 +363,10 @@ def _glob_regex(pattern):
         else:
             out.append(re.escape(pattern[i]))
             i += 1
-    return anchored, re.compile("".join(out) + r"\Z")
+    try:
+        return anchored, re.compile("".join(out) + r"\Z")
+    except re.error:
+        return None
 
 
 def attribute_rules(text):
@@ -469,9 +487,10 @@ def same_hunk(diffmap, side, start, end):
 
 def validate_comments(comments, maps, narrowed=None, learn=None):
     """(staged, snapped, dropped). With `learn`, each staged comment's receipt
-    row for review learning goes in it under the comment's identity hash."""
+    row for review learning goes in it under the comment's identity key."""
     staged, snapped, dropped = [], [], []
     narrowed = [] if narrowed is None else narrowed
+    learn_seen = {}
     for c in comments:
         if not isinstance(c, dict):
             dropped.append({"value": c, "reason": "comment must be an object"})
@@ -519,7 +538,11 @@ def validate_comments(comments, maps, narrowed=None, learn=None):
         if new_line != line:
             snapped.append({"path": path, "from": line, "to": new_line})
         if learn is not None:
-            learn[identity_hash(entry)] = review_learnings.staged_meta(c, entry)
+            base = identity_hash(entry)
+            idx = learn_seen.get(base, 0)
+            learn_seen[base] = idx + 1
+            key = base if idx == 0 else "%s#%d" % (base, idx)
+            learn[key] = review_learnings.staged_meta(c, entry)
         staged.append(entry)
     return staged, snapped, dropped
 
@@ -537,7 +560,7 @@ def representable(entry):
     return bool(isinstance(path, str) and path.strip() and isinstance(body, str) and body.strip())
 
 
-def render_carried(findings):
+def render_carried(findings, max_chars=MAX_BODY_CHARS):
     """(body, carried, overflow) for findings with no addressable line.
 
     Truncation is never silent: a finding that does not fit is returned as
@@ -557,7 +580,7 @@ def render_carried(findings):
             where, entry.get("side") or "RIGHT", entry.get("reason", "not addressable"),
             "\n".join("  > " + row for row in text.splitlines() or [""]),
         )
-        if size + len(rendered) > MAX_BODY_CHARS:
+        if size + len(rendered) > max_chars:
             overflow.append(dict(entry, reason="did not fit in the review body; %s" % entry.get("reason", "not addressable")))
             continue
         carried.append(entry)
@@ -568,8 +591,38 @@ def render_carried(findings):
     return header, carried, overflow
 
 
+_INV_CACHE = None
+
+
+@contextlib.contextmanager
+def invocation_cache():
+    """Per-CLI-invocation cache for immutable/read-once lookups within one command."""
+    global _INV_CACHE
+    if _INV_CACHE is not None:
+        yield _INV_CACHE
+        return
+    _INV_CACHE = {}
+    try:
+        yield _INV_CACHE
+    finally:
+        _INV_CACHE = None
+
+
+def _invalidate_review_cache(repo, pr):
+    if _INV_CACHE is None:
+        return
+    _INV_CACHE.pop(("reviews", repo, int(pr)), None)
+    for k in [key for key in _INV_CACHE if isinstance(key, tuple) and key[:3] == ("review_comments", repo, int(pr))]:
+        _INV_CACHE.pop(k, None)
+
+
 def current_login():
-    return gh(["api", "user", "-q", ".login"]).strip()
+    if _INV_CACHE is not None and "login" in _INV_CACHE:
+        return _INV_CACHE["login"]
+    login = gh(["api", "user", "-q", ".login"]).strip()
+    if _INV_CACHE is not None:
+        _INV_CACHE["login"] = login
+    return login
 
 
 def graphql(query, variables, retry=False):
@@ -608,7 +661,7 @@ def field(data, *keys):
     return node
 
 
-REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+REPO_RE = re.compile(r"(?!\.{1,2}/)([A-Za-z0-9_.-]+)/(?!\.{1,2}\Z)([A-Za-z0-9_.-]+)")
 # canonical full_name -> the spelling this invocation was given, so a receipt
 # written under that spelling by an older release is still found.
 GIVEN_SPELLING = {}
@@ -629,7 +682,7 @@ def canonical_repo(repo):
     cache = cache_path("repo", repo.lower())
     hit = read_cache(cache, FILES_CACHE_TTL)
     name = hit.get("full_name") if isinstance(hit, dict) else None
-    if not (isinstance(name, str) and REPO_RE.fullmatch(name) and name.lower() == repo.lower()):
+    if not (isinstance(name, str) and REPO_RE.fullmatch(name)):
         name = gh(["api", f"repos/{repo}", "--jq", ".full_name"]).strip()
         if not REPO_RE.fullmatch(name):
             raise ValueError(f"GitHub returned no repository name for {repo}")
@@ -639,25 +692,43 @@ def canonical_repo(repo):
     return name
 
 
+def list_reviews(repo, pr):
+    """All reviews on PR, cached within a single CLI invocation until mutated."""
+    key = ("reviews", repo, int(pr))
+    if _INV_CACHE is not None and key in _INV_CACHE:
+        return _INV_CACHE[key]
+    out = gh(["api", f"repos/{repo}/pulls/{pr}/reviews?per_page=100", "--paginate", "--jq", ".[]"])
+    reviews = ndjson(out)
+    if _INV_CACHE is not None:
+        _INV_CACHE[key] = reviews
+    return reviews
+
+
 def pending_review(repo, pr):
     """The current user's PENDING review as {"id", "node_id"}, or None.
 
     REST node_id is the GraphQL PullRequestReview id (verified identical) —
     usable directly in mutations.
     """
-    out = gh(["api", f"repos/{repo}/pulls/{pr}/reviews?per_page=100", "--paginate", "--jq", ".[]"])
+    reviews = list_reviews(repo, pr)
     login = current_login()
-    for review in ndjson(out):
-        if review.get("state") == "PENDING" and review.get("user", {}).get("login") == login:
+    for review in reviews:
+        if review.get("state") == "PENDING" and (review.get("user") or {}).get("login") == login:
             return review
     return None
 
 
 def review_comments(repo, pr, review_id):
     """All comments on a (pending) review, oldest first."""
+    key = ("review_comments", repo, int(pr), review_id)
+    if _INV_CACHE is not None and key in _INV_CACHE:
+        return _INV_CACHE[key]
     out = gh(["api", f"repos/{repo}/pulls/{pr}/reviews/{review_id}/comments?per_page=100",
               "--paginate", "--jq", ".[]"])
-    return ndjson(out)
+    comments = ndjson(out)
+    if _INV_CACHE is not None:
+        _INV_CACHE[key] = comments
+    return comments
 
 
 # A receipt is only useful while its pending review is still around to be
@@ -742,8 +813,20 @@ def receipt_rows(comments):
 ANCHOR_KEYS = ("line", "side", "start_line", "start_side")
 
 
+def comment_keys(comments):
+    """Unique key per comment in order: `hash` for the first, `hash#N` for duplicates."""
+    seen = {}
+    keys = []
+    for c in comments or []:
+        base = identity_hash(c)
+        idx = seen.get(base, 0)
+        seen[base] = idx + 1
+        keys.append(base if idx == 0 else "%s#%d" % (base, idx))
+    return keys
+
+
 def staged_anchors(comments):
-    """{identity hash: anchor} for comments that carry a line.
+    """{identity key: anchor} for comments that carry a line.
 
     GitHub re-reads a pending comment with no line and no range, only a
     position, so a multi-line comment restored from that alone came back on
@@ -751,9 +834,9 @@ def staged_anchors(comments):
     They are not part of ownership: the fingerprint never reads them.
     """
     anchors = {}
-    for c in comments or []:
+    for c, key in zip(comments or [], comment_keys(comments)):
         if isinstance(c, dict) and isinstance(c.get("line"), int) and not isinstance(c.get("line"), bool):
-            anchors[identity_hash(c)] = {k: c[k] for k in ANCHOR_KEYS if c.get(k) is not None}
+            anchors[key] = {k: c[k] for k in ANCHOR_KEYS if c.get(k) is not None}
     return anchors
 
 
@@ -762,8 +845,8 @@ def with_anchors(comments, anchors):
     if not isinstance(anchors, dict):
         return comments
     out = []
-    for c in comments:
-        anchor = anchors.get(identity_hash(c)) if c.get("line") is None else None
+    for c, key in zip(comments, comment_keys(comments)):
+        anchor = anchors.get(key) if c.get("line") is None else None
         out.append(dict(c, **anchor) if isinstance(anchor, dict) else c)
     return out
 
@@ -779,7 +862,8 @@ def restore_anchor(comment):
     A pending comment re-read from GitHub has no line, only a position, so a
     payload built from line alone would 422 and lose the restoration. The
     staged line, side and range are used when the receipt kept them
-    (with_anchors), so a multi-line comment comes back multi-line.
+    (with_anchors), so a multi-line comment comes back multi-line. File-level
+    comments omit line/position and carry subject_type="file".
     """
     entry = {"path": comment.get("path"), "body": comment.get("body")}
     if comment.get("line") is not None:
@@ -787,6 +871,8 @@ def restore_anchor(comment):
                       if comment.get(key) is not None})
     elif comment.get("position") is not None:
         entry["position"] = comment["position"]
+    elif comment.get("subject_type") == "file" or (comment.get("line") is None and comment.get("position") is None):
+        entry["subject_type"] = "file"
     return entry
 
 
@@ -794,27 +880,28 @@ def remember_review(repo, pr, review, comments, body="", anchors=None, learn=Non
     """Write the ownership receipt. Anchors and learning rows already recorded
     for comments still in the draft are kept, so a refresh after a reply does
     not lose them. Neither is part of ownership."""
-    from state import atomic_write
+    from state import _locked, atomic_write
     path = receipt_path(repo, pr, review["id"])
-    current = {identity_hash(c) for c in comments}
-    prior = read_receipt(repo, pr, review["id"])
-    kept = prior.get("anchors")
-    kept = {k: v for k, v in kept.items() if k in current} if isinstance(kept, dict) else {}
-    kept.update({k: v for k, v in staged_anchors(comments).items() if k in current})
-    kept.update({k: v for k, v in (anchors or {}).items() if k in current})
-    rows = prior.get("learn")
-    rows = {k: v for k, v in rows.items() if k in current} if isinstance(rows, dict) else {}
-    rows.update({k: v for k, v in (learn or {}).items() if k in current})
-    # GitHub re-reads a pending comment with only a position; a submitted one
-    # still reports it as original_position, so it pairs an edit with its row.
-    for c in comments:
-        key = identity_hash(c)
-        if isinstance(rows.get(key), dict) and isinstance(c.get("position"), int):
-            rows[key] = dict(rows[key], position=c["position"])
-    atomic_write(str(path), {"scheme": RECEIPT_SCHEME, "review_id": review["id"],
-                             "fingerprint": review_fingerprint(body, comments),
-                             "comments": receipt_rows(comments), "anchors": kept, "learn": rows})
-    prune_receipts(keep=path)
+    keys = comment_keys(comments)
+    current = set(keys)
+    with _locked(str(path)):
+        prior = read_receipt(repo, pr, review["id"])
+        kept = prior.get("anchors")
+        kept = {k: v for k, v in kept.items() if k in current} if isinstance(kept, dict) else {}
+        kept.update({k: v for k, v in staged_anchors(comments).items() if k in current})
+        kept.update({k: v for k, v in (anchors or {}).items() if k in current})
+        rows = prior.get("learn")
+        rows = {k: v for k, v in rows.items() if k in current} if isinstance(rows, dict) else {}
+        rows.update({k: v for k, v in (learn or {}).items() if k in current})
+        # GitHub re-reads a pending comment with only a position; a submitted one
+        # still reports it as original_position, so it pairs an edit with its row.
+        for c, key in zip(comments, keys):
+            if isinstance(rows.get(key), dict) and isinstance(c.get("position"), int):
+                rows[key] = dict(rows[key], position=c["position"])
+        atomic_write(str(path), {"scheme": RECEIPT_SCHEME, "review_id": review["id"],
+                                 "fingerprint": review_fingerprint(body, comments),
+                                 "comments": receipt_rows(comments), "anchors": kept, "learn": rows})
+        prune_receipts(keep=path)
 
 
 def remember_posted(repo, pr, review, fallback, body, learn=None):
@@ -862,10 +949,11 @@ def ownership_refusal(review, comments, receipt, owned, recoverable):
     elif not receipt:
         refusal["reason"] = "pending review has no ownership receipt (hand-drafted or staged elsewhere); preserve it"
     elif not owned:
-        stored = {(row.get("path"), row.get("sha256")) for row in receipt.get("comments") or []
-                  if isinstance(row, dict)}
-        current = {(row["path"], row["sha256"]) for row in receipt_rows(comments)}
-        refusal["changed_paths"] = sorted({path for path, _ in stored ^ current})
+        stored = Counter((row.get("path"), row.get("sha256")) for row in receipt.get("comments") or []
+                         if isinstance(row, dict))
+        current = Counter((row["path"], row["sha256"]) for row in receipt_rows(comments))
+        changed = (stored - current) | (current - stored)
+        refusal["changed_paths"] = sorted({path for path, _ in changed})
         refusal["reason"] = "pending review was edited after staging; preserve it"
     else:
         refusal["reason"] = ("pending review contains a reply whose thread could not be found, so "
@@ -891,7 +979,8 @@ def pending_snapshot(repo, pr, force=False):
         return None, ownership_refusal(review, comments, receipt, owned, recoverable)
     # The backup restores from these: give each its staged anchor back.
     comments = with_anchors(comments, receipt.get("anchors"))
-    return {"review": review, "comments": comments, "replies": targets or [], "forced": not owned}, None
+    return {"review": review, "comments": comments, "replies": targets or [],
+            "learn": receipt.get("learn") or {}, "forced": not owned}, None
 
 
 def reply_targets(repo, pr, replies):
@@ -929,6 +1018,7 @@ def clear_pending_guarded(repo, pr, force):
     backup = receipt_path(repo, pr, review["id"]).with_suffix(".backup.json")
     atomic_write(str(backup), snapshot)
     gh(["api", f"repos/{repo}/pulls/{pr}/reviews/{review['id']}", "--method", "DELETE"])
+    _invalidate_review_cache(repo, pr)
     return {"deleted": review["id"], "forced": snapshot["forced"], "backup": str(backup)}, None
 
 
@@ -945,7 +1035,13 @@ def require_head(repo, pr, commit):
 
 
 def base_sha(repo, pr):
-    return gh(["api", f"repos/{repo}/pulls/{pr}", "--jq", ".base.sha"]).strip()
+    key = ("base_sha", repo, int(pr))
+    if _INV_CACHE is not None and key in _INV_CACHE:
+        return _INV_CACHE[key]
+    sha = gh(["api", f"repos/{repo}/pulls/{pr}", "--jq", ".base.sha"]).strip()
+    if _INV_CACHE is not None:
+        _INV_CACHE[key] = sha
+    return sha
 
 
 # The file list at one head, kept briefly so the lenses' `extract` calls and
@@ -1022,8 +1118,9 @@ def listed_for_other_head(files, commit):
 
 def pinned_files(repo, pr, commit, cached=False):
     require_head(repo, pr, commit)
-    path = cache_path("files", repo, pr, commit)
     if cached:
+        base = base_sha(repo, pr)
+        path = cache_path("files", repo, pr, commit, base)
         files = read_cache(path, FILES_CACHE_TTL)
         if isinstance(files, list):
             return files
@@ -1036,7 +1133,8 @@ def pinned_files(repo, pr, commit, cached=False):
             raise ValueError("GitHub's file listing still describes another head than %s (%s); "
                              "retry once it catches up" % (commit, ", ".join(stale[:5])))
     require_head(repo, pr, commit)
-    write_cache(path, files)
+    base = base_sha(repo, pr)
+    write_cache(cache_path("files", repo, pr, commit, base), files)
     return files
 
 
@@ -1063,7 +1161,7 @@ def contents(repo, commit, path):
 
 def file_bytes(repo, commit, path, meta):
     """A file's bytes: inline base64 up to 1 MB, the raw media type above that."""
-    if meta.get("encoding") == "base64" and meta.get("content"):
+    if meta.get("encoding") == "base64" and isinstance(meta.get("content"), str):
         return base64.b64decode(meta["content"])
     return gh(["api", "-H", "Accept: application/vnd.github.raw+json",
                f"repos/{repo}/contents/{quote(path.strip('/'))}?ref={commit}"],
@@ -1185,6 +1283,7 @@ def post_review(repo, pr, commit, staged, body=""):
         fields["comments"] = staged
     payload = json.dumps(fields)
     out = gh(["api", f"repos/{repo}/pulls/{pr}/reviews", "--method", "POST", "--input", "-"], payload)
+    _invalidate_review_cache(repo, pr)
     return json.loads(out)
 
 
@@ -1528,20 +1627,92 @@ def line_range(spec, total):
     return start, end
 
 
-def render_file(path, commit, data, spec=None):
-    """Numbered lines as GitHub counts them, so anchors can be checked directly."""
-    if b"\x00" in data[:8192]:
-        return f"--- {path} @ {commit[:12]}: binary, {len(data)} bytes; not shown\n"
-    lines = patch_lines(data.decode("utf-8", "replace"))
+def render_text(path, commit, text, spec=None):
+    """Numbered lines as GitHub counts them from decoded text, so anchors can be checked directly."""
+    safe_path = visible_name(path)
+    lines = patch_lines(text)
     crlf = bool(lines) and all(line.endswith("\r") for line in lines)
     if crlf:
         lines = [line[:-1] for line in lines]
     start, end = line_range(spec, len(lines)) if spec else (1, len(lines))
-    out = ["--- %s @ %s (%d line%s%s%s)" % (path, commit[:12], len(lines), "" if len(lines) == 1 else "s",
+    out = ["--- %s @ %s (%d line%s%s%s)" % (safe_path, commit[:12], len(lines), "" if len(lines) == 1 else "s",
                                          ", CRLF" if crlf else "",
                                          "" if not spec else ", showing %d-%d" % (start, end))]
     out.extend("%6d\t%s" % (n, visible(lines[n - 1])) for n in range(start, end + 1))
     return "\n".join(out) + "\n"
+
+
+def render_file(path, commit, data, spec=None):
+    """Numbered lines as GitHub counts them, so anchors can be checked directly."""
+    safe_path = visible_name(path)
+    if b"\x00" in data[:8192]:
+        return f"--- {safe_path} @ {commit[:12]}: binary, {len(data)} bytes; not shown\n"
+    return render_text(path, commit, data.decode("utf-8", "replace"), spec)
+
+
+def _show_cached(repo, commit, path, limit):
+    """Fetch and cache file/dir/symlink/submodule/missing metadata and text at commit (7-day SHA cache)."""
+    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("a full 40-character commit SHA is required")
+    norm = (path or "").strip("/")
+    if any(part in ("..", ".") for part in norm.split("/")) or "\x00" in norm:
+        raise ValueError("path must be relative to the repository root")
+    cache = cache_path("show", repo, commit, norm)
+    hit = read_cache(cache, CONTENT_CACHE_TTL)
+    if isinstance(hit, dict) and "kind" in hit:
+        kind = hit["kind"]
+        if kind == "missing":
+            raise ValueError(f"{norm or '/'} does not exist at {commit}")
+        if kind == "file":
+            size = hit.get("size") or 0
+            if size > limit or ("text" in hit and hit["text"] is not None):
+                return hit
+        else:
+            return hit
+
+    try:
+        meta = contents(repo, commit, norm)
+    except ValueError as error:
+        if "does not exist at" in str(error):
+            write_cache(cache, {"kind": "missing"})
+        raise
+
+    if isinstance(meta, list):
+        rows = sorted(meta, key=lambda e: (e.get("type") != "dir", e.get("name") or ""))
+        entry = {"kind": "dir", "rows": [
+            {"name": e.get("name") or "", "type": e.get("type"), "size": e.get("size")}
+            for e in rows
+        ]}
+        write_cache(cache, entry)
+        return entry
+    kind = meta.get("type")
+    if kind == "symlink":
+        entry = {"kind": "symlink", "target": str(meta.get("target"))}
+        write_cache(cache, entry)
+        return entry
+    if kind == "submodule":
+        entry = {"kind": "submodule", "sha": str(meta.get("sha")),
+                 "url": str(meta.get("submodule_git_url"))}
+        write_cache(cache, entry)
+        return entry
+    if kind != "file":
+        raise ValueError(f"{visible_name(path)} is a {kind!r}, not a file or directory")
+    size = meta.get("size") or 0
+    if size > limit:
+        entry = {"kind": "file", "size": size}
+        write_cache(cache, entry)
+        return entry
+    data = file_bytes(repo, commit, norm, meta)
+    if b"\x00" in data[:8192]:
+        entry = {"kind": "binary", "size": len(data)}
+        write_cache(cache, entry)
+        return entry
+    text = data.decode("utf-8", "replace")
+    entry = {"kind": "file", "size": size, "text": text}
+    write_cache(cache, entry)
+    if size <= GITATTRIBUTES_MAX_BYTES:
+        write_cache(cache_path("text", repo, commit, norm), {"text": text})
+    return entry
 
 
 def cmd_show(a):
@@ -1550,36 +1721,103 @@ def cmd_show(a):
     Reading code at the pinned SHA is the only way a finding is judged against
     the revision under review; a local working tree is usually at another one.
     """
-    meta = contents(a.repo, a.commit, a.path)
-    if isinstance(meta, list):
-        rows = sorted(meta, key=lambda e: (e.get("type") != "dir", e.get("name") or ""))
-        print("--- %s/ @ %s (%d entries)" % (a.path.strip("/") or ".", a.commit[:12], len(rows)))
-        for entry in rows:
-            suffix = "/" if entry.get("type") == "dir" else ""
-            print("%s%s\t%s" % (visible_name(entry.get("name") or ""), suffix,
-                                entry.get("size") if entry.get("type") == "file" else entry.get("type")))
+    limit = SHOW_RANGE_MAX_BYTES if a.lines else SHOW_MAX_BYTES
+    entry = _show_cached(a.repo, a.commit, a.path, limit)
+    kind = entry["kind"]
+    safe_path = visible_name(a.path)
+    if kind == "dir":
+        rows = entry["rows"]
+        print("--- %s/ @ %s (%d entries)" % (visible_name(a.path.strip("/") or "."), a.commit[:12], len(rows)))
+        for row in rows:
+            suffix = "/" if row.get("type") == "dir" else ""
+            print("%s%s\t%s" % (visible_name(row.get("name") or ""), suffix,
+                                row.get("size") if row.get("type") == "file" else row.get("type")))
         return
-    kind = meta.get("type")
     if kind == "symlink":
-        print(f"--- {a.path} @ {a.commit[:12]}: symlink to {visible_name(str(meta.get('target')))}")
+        print(f"--- {safe_path} @ {a.commit[:12]}: symlink to {visible_name(entry['target'])}")
         return
     if kind == "submodule":
-        print(f"--- {a.path} @ {a.commit[:12]}: submodule at {meta.get('sha')} ({meta.get('submodule_git_url')})")
+        print(f"--- {safe_path} @ {a.commit[:12]}: submodule at {visible_name(entry['sha'])} ({visible_name(entry['url'])})")
         return
-    if kind != "file":
-        raise ValueError(f"{a.path} is a {kind!r}, not a file or directory")
-    size = meta.get("size") or 0
-    limit = SHOW_RANGE_MAX_BYTES if a.lines else SHOW_MAX_BYTES
+    if kind == "binary":
+        print(f"--- {safe_path} @ {a.commit[:12]}: binary, {entry['size']} bytes; not shown")
+        return
+    size = entry.get("size") or 0
     if size > limit:
         # Past the range limit the file cannot be read through this helper at
         # all, so coverage cannot complete. Retrying cannot change that; it is
         # the user's call (a watcher parks the head with `block`).
-        raise ValueError(f"{a.path} is {size} bytes at {a.commit[:12]}; "
+        raise ValueError(f"{safe_path} is {size} bytes at {a.commit[:12]}; "
                          + ("pass --lines START:END to read part of it" if not a.lines
                             else f"too large to read here (limit {limit}); it stays unreviewed, which "
                                  "only the user can accept: report it (a watcher blocks the head, never "
                                  "releases it)"))
-    sys.stdout.write(render_file(a.path, a.commit, file_bytes(a.repo, a.commit, a.path, meta), a.lines))
+    sys.stdout.write(render_text(a.path, a.commit, entry["text"], a.lines))
+
+
+ROOT_RULE_FILES = ("CLAUDE.md", "AGENTS.md", "REVIEW.md", "CONTRIBUTING.md")
+DIR_RULE_FILES = ("CLAUDE.md", "AGENTS.md")
+
+
+def _tree_at(repo, commit):
+    """Cached recursive Git tree at `commit`, or None if unavailable."""
+    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        return None
+    cache = cache_path("tree", repo, commit)
+    hit = read_cache(cache, CONTENT_CACHE_TTL)
+    if isinstance(hit, dict) and isinstance(hit.get("paths"), list):
+        return hit
+    try:
+        data = json.loads(gh(["api", f"repos/{repo}/git/trees/{commit}?recursive=1"]))
+    except subprocess.CalledProcessError as error:
+        if not_found(error):
+            return None
+        raise
+    if not isinstance(data, dict) or not isinstance(data.get("tree"), list):
+        return None
+    paths = [e["path"] for e in data["tree"]
+             if isinstance(e, dict) and e.get("type") == "blob" and isinstance(e.get("path"), str)]
+    entry = {"paths": paths, "truncated": bool(data.get("truncated"))}
+    write_cache(cache, entry)
+    return entry
+
+
+def cmd_repo_rules(a):
+    """Fetch repository rule files at BASE in a single Git tree lookup."""
+    files = pinned_files(a.repo, a.pr, a.commit, cached=True)
+    base = base_sha(a.repo, a.pr)
+    wanted = set(ROOT_RULE_FILES)
+    for f in files:
+        parts = (f.get("filename") or "").split("/")[:-1]
+        for idx in range(1, len(parts) + 1):
+            prefix = "/".join(parts[:idx])
+            for name in DIR_RULE_FILES:
+                wanted.add(f"{prefix}/{name}")
+    tree = _tree_at(a.repo, base)
+    truncated = bool(tree and tree.get("truncated"))
+    if tree is not None:
+        present = sorted(set(tree["paths"]) & wanted)
+        if truncated:
+            for root_file in ROOT_RULE_FILES:
+                if root_file not in present:
+                    present.append(root_file)
+            present = sorted(set(present))
+    else:
+        present = sorted(ROOT_RULE_FILES)
+    loaded = []
+    for path in present:
+        text = text_at(a.repo, base, path, SHOW_MAX_BYTES)
+        if text is not None:
+            loaded.append({"path": visible_name(path), "content": visible(text)})
+    print(json.dumps({
+        "repo": a.repo,
+        "pr": a.pr,
+        "commit": a.commit,
+        "base": base,
+        "truncated": truncated,
+        "checked_paths": sorted(wanted),
+        "files": loaded,
+    }, indent=1))
 
 
 def cmd_delta(a):
@@ -1587,7 +1825,8 @@ def cmd_delta(a):
     files = pinned_files(a.repo, a.pr, a.commit)
     rules = generated_rules(a.repo, a.pr)
     prior = load_verdict(a.repo, a.pr)
-    report = {"commit": a.commit, "since": a.since, "incremental": False}
+    unlisted = unlisted_count(a.repo, a.pr, files)
+    report = {"commit": a.commit, "since": a.since, "incremental": False, "unlisted": unlisted}
     try:
         carried = carried_paths(files, prior, a.since)
     except ValueError as error:
@@ -1632,11 +1871,11 @@ def harvest_learnings(repo, pr):
     review that has a learning receipt and was not processed before. A review
     staged by an older release has no learning rows and is skipped.
     """
-    out = gh(["api", f"repos/{repo}/pulls/{pr}/reviews?per_page=100", "--paginate", "--jq", ".[]"])
+    reviews = list_reviews(repo, pr)
     login = current_login()
     done = review_learnings.processed(repo)
     learned = []
-    for review in ndjson(out):
+    for review in reviews:
         rid = review.get("id")
         if (review.get("state") in (None, "PENDING") or (review.get("user") or {}).get("login") != login
                 or not isinstance(rid, int) or rid in done):
@@ -1651,17 +1890,18 @@ def harvest_learnings(repo, pr):
 
 
 def cmd_pending(a):
-    review = pending_review(a.repo, a.pr)
-    if review:
-        print(json.dumps(review))
-    # Learning rides on this read because every review-pr pass, watcher
-    # dispatched or not, starts with it. It never changes what pending reports.
-    try:
-        for item in harvest_learnings(a.repo, a.pr):
-            print("learned %d edit(s) from submitted review %d" % (item["changes"], item["review_id"]),
-                  file=sys.stderr)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
-        print("review learnings not updated: %s" % error, file=sys.stderr)
+    with invocation_cache():
+        review = pending_review(a.repo, a.pr)
+        if review:
+            print(json.dumps(review))
+        # Learning rides on this read because every review-pr pass, watcher
+        # dispatched or not, starts with it. It never changes what pending reports.
+        try:
+            for item in harvest_learnings(a.repo, a.pr):
+                print("learned %d edit(s) from submitted review %d" % (item["changes"], item["review_id"]),
+                      file=sys.stderr)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
+            print("review learnings not updated: %s" % error, file=sys.stderr)
 
 
 def cmd_learnings(a):
@@ -1745,7 +1985,8 @@ def cmd_resolve_thread(a):
     require_head(a.repo, a.pr, a.commit)
     thread = require_thread(a.repo, a.pr, a.thread_id, own=True)
     evidence = json.loads(Path(a.evidence_file).read_text())
-    if (evidence.get("thread_id") != a.thread_id or evidence.get("head_sha") != a.commit
+    if (not isinstance(evidence, dict)
+            or evidence.get("thread_id") != a.thread_id or evidence.get("head_sha") != a.commit
             or not isinstance(evidence.get("explanation"), str) or not evidence["explanation"].strip()):
         raise ValueError("resolution evidence must identify this thread, reviewed head, and why the issue is addressed")
     if a.dry_run or thread.get("isResolved"):
@@ -1777,6 +2018,7 @@ def cmd_reply(a):
             ["api", f"repos/{a.repo}/pulls/{a.pr}/reviews", "--method", "POST", "--input", "-"],
             json.dumps({"commit_id": a.commit}),
         ))
+        _invalidate_review_cache(a.repo, a.pr)
         review = {"id": created["id"], "node_id": created["node_id"], "body": created.get("body") or ""}
         owned = True
         # Receipt first: if the head check below or the reply fails, the empty
@@ -1790,6 +2032,7 @@ def cmd_reply(a):
     result = graphql(REPLY_MUTATION, {
         "thread": a.thread_id, "review": review["node_id"], "body": body,
     })
+    _invalidate_review_cache(a.repo, a.pr)
     if owned:
         # Keep the receipt in step with our own reply, so a later refusal names
         # the reply rather than misreporting the draft as hand-edited.
@@ -1808,14 +2051,16 @@ def cmd_reply(a):
 def cmd_verdict(a):
     """The recorded verdict for this PR, and whether it stands at the pinned head."""
     files = pinned_files(a.repo, a.pr, a.commit)
+    unlisted = unlisted_count(a.repo, a.pr, files)
     diff = diff_fingerprint(files)
     prior = load_verdict(a.repo, a.pr)
     shown = {k: v for k, v in prior.items() if k != "patches"} if prior else None
     patches = (prior or {}).get("patches")
     earlier = (prior or {}).get("carried_to") or (prior or {}).get("head")
     print(json.dumps({"repo": a.repo, "pr": a.pr, "commit": a.commit, "diff_fingerprint": diff,
-                      "prior": shown, "diff_unchanged": bool(prior) and prior.get("diff") == diff,
-                      "standing_ready": standing_ready(prior, diff),
+                      "prior": shown, "diff_unchanged": bool(prior) and prior.get("diff") == diff and not unlisted,
+                      "standing_ready": standing_ready(prior, diff) and not unlisted,
+                      "unlisted": unlisted,
                       # An earlier head with per-file coverage: `delta --since` it.
                       "incremental_since": earlier if isinstance(patches, dict) and earlier != a.commit else None},
                      indent=1))
@@ -1847,12 +2092,17 @@ def restore_draft(repo, pr, cleared):
             if lost:
                 print(f"{lost} reply(ies) could not be restored; recovery snapshot retained", file=sys.stderr)
             remember_posted(repo, pr, restored, previous["comments"],
-                            restored.get("body") or old.get("body") or "")
+                            restored.get("body") or old.get("body") or "", previous.get("learn"))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         print("automatic restoration unavailable; recovery snapshot retained", file=sys.stderr)
 
 
 def cmd_stage(a):
+    with invocation_cache():
+        _cmd_stage(a)
+
+
+def _cmd_stage(a):
     with open(a.input) as fh:
         data = json.load(fh)
     comments, notes, reviewed, verdict, override = stage_request(data)
@@ -1883,12 +2133,18 @@ def cmd_stage(a):
                                unlisted_count(a.repo, a.pr, files))
     narrowed, learn = [], {}
     staged, snapped, dropped = validate_comments(comments, build_maps(files), narrowed, learn)
+    notes_text = render_notes(notes)
+    if len(MARKER + "\n\n" + notes_text) > GITHUB_MAX_BODY_CHARS:
+        raise ValueError("rendered notes exceed GitHub's %d-character review body limit" % GITHUB_MAX_BODY_CHARS)
     # A finding that failed to anchor is carried in the review body; only input
     # with nothing renderable in it is omitted. `complete` therefore means every
     # finding reached the author, not that every finding reached a diff line.
-    body, carried, overflow = render_carried([d for d in dropped if representable(d)])
-    if notes:
-        body = (body or MARKER + "\n\n") + render_notes(notes)
+    carried_budget = max(0, min(MAX_BODY_CHARS, GITHUB_MAX_BODY_CHARS - len(notes_text) - 100))
+    body, carried, overflow = render_carried([d for d in dropped if representable(d)], max_chars=carried_budget)
+    if notes_text:
+        body = (body or MARKER + "\n\n") + notes_text
+    if len(body) > GITHUB_MAX_BODY_CHARS:
+        raise ValueError("rendered review body exceeds GitHub's %d-character limit" % GITHUB_MAX_BODY_CHARS)
     omitted = [d for d in dropped if not representable(d)] + overflow
     refusal = verdict_refusal(verdict, len(staged) + len(carried) + len(notes), coverage, prior, diff, override)
     if refusal:
@@ -1935,6 +2191,7 @@ def cmd_stage(a):
         print(json.dumps({**report, "complete": True, "note": "no findings; nothing created"}, indent=1))
         return
 
+    require_head(a.repo, a.pr, a.commit)
     cleared = None
     if a.replace_pending:
         # Refuse (and print the report) BEFORE posting anything new — never
@@ -2026,6 +2283,7 @@ COMMANDS = {
     "verdict": cmd_verdict,
     "show": cmd_show,
     "delta": cmd_delta,
+    "repo-rules": cmd_repo_rules,
     "learnings": cmd_learnings,
 }
 
@@ -2044,7 +2302,7 @@ def main():
         if name == "clear-pending":
             sp.add_argument("--force", action="store_true",
                              help="delete even if it holds comments not staged by this script")
-        if name in ("map", "extract", "resolve-thread", "reply", "verdict", "delta"):
+        if name in ("map", "extract", "resolve-thread", "reply", "verdict", "delta", "repo-rules"):
             sp.add_argument("--commit", required=True, help="full reviewed head SHA")
         if name == "extract":
             sp.add_argument("paths", nargs="*")
@@ -2076,8 +2334,9 @@ def main():
             sp.add_argument("--dry-run", action="store_true")
     a = p.parse_args()
     try:
-        a.repo = canonical_repo(a.repo)
-        COMMANDS[a.cmd](a)
+        with invocation_cache():
+            a.repo = canonical_repo(a.repo)
+            COMMANDS[a.cmd](a)
     except subprocess.TimeoutExpired:
         print("gh timed out; inspect remote state before retrying a mutation", file=sys.stderr)
         sys.exit(1)
