@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 EMITTER = ROOT / "scripts" / "emit_payload.py"
 
 sys.path.insert(0, str(ROOT / "scripts"))
+import payload  # noqa: E402
 import routing  # noqa: E402
 
 CONFIG_OVERRIDES = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "HERMES_HOME", "PI_CODING_AGENT_DIR",
@@ -240,6 +241,36 @@ class TestFailsOpen(unittest.TestCase):
             log_text = (Path(tmp) / "emit-payload.log").read_text(encoding="utf-8")
             self.assertEqual(len(log_text.splitlines()), 1)
             self.assertLessEqual(len(log_text.strip()), 200)
+
+
+class TestClaudePolicyRender(unittest.TestCase):
+    """Claude's rendered policy stays compact, well-formed, and deterministic."""
+
+    @staticmethod
+    def flat(text):
+        return " ".join(text.split())
+
+    def test_claude_render_keeps_core_rules(self):
+        out = self.flat(emit(ROOT, {"LEOS_AGENT_HARNESS": "claude"}).stdout)
+        for kept in ("Never pick a child pricier than the parent",
+                     "with a named check",
+                     "Verify results yourself with evidence"):
+            with self.subTest(kept=kept):
+                self.assertIn(kept, out)
+
+    def test_removal_leaves_well_formed_prose(self):
+        out = emit(ROOT, {"LEOS_AGENT_HARNESS": "claude"}).stdout
+        for line in out.splitlines():
+            self.assertNotIn("  ", line.lstrip(" "))
+        self.assertNotIn(" .", out)
+        self.assertNotIn(";.", out)
+        self.assertNotIn(" \n", out)
+        self.assertNotIn("\n\n\n", out)
+
+    def test_claude_render_is_deterministic(self):
+        config = {}
+        first = payload.payload_body(ROOT, "claude", config)
+        self.assertEqual(first, payload.payload_body(ROOT, "claude", config))
 
 
 if __name__ == "__main__":

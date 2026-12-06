@@ -53,7 +53,9 @@ export function answerFor(e, result) {
 
 /** Spawns the routing policy covers: the model's own Agent calls and teammates. */
 export function routable(e, origin) {
-  return !e.fork && !e.workflow && origin?.plugin === 'engine';
+  // A fork inherits the parent and ignores `model`; a resumed agent keeps the
+  // model it started on; a workflow agent's content cannot be rewritten; another plugin's own $.agent.spawn was never routed.
+  return !e.fork && !e.workflow && !e.resume && origin?.plugin === 'engine';
 }
 
 async function decide($, e, extraArgs = []) {
@@ -116,11 +118,11 @@ export const register = (on) => {
 
   on('agent.spawn', async ($, e, next) => {
     if (!routable(e, next.origin)) return next(e);
-    const marker = await $.env.get('LEOS_AGENT_CLAUDE_SPAWN_MOD');
-    const isSiblingAfterStandDown = marker !== $.plugin.root && armed && stoodDown;
-    if (marker !== $.plugin.root && !isSiblingAfterStandDown) return next(e);
     let answer = {};
     try {
+      const marker = await $.env.get('LEOS_AGENT_CLAUDE_SPAWN_MOD');
+      const isSiblingAfterStandDown = marker !== $.plugin.root && armed && stoodDown;
+      if (marker !== $.plugin.root && !isSiblingAfterStandDown) return next(e);
       const decision = await decide($, e, isSiblingAfterStandDown ? ['--if-unseen'] : []);
       if (decision?.reason === 'already-decided') return next(e);
       answer = answerFor(e, decision);

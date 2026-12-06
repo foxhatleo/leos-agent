@@ -364,6 +364,12 @@ def scan_codex(since, root=None):
     return finish(out)
 
 
+def _numeric_fields(mapping, keys):
+    """Whether every present value under `keys` is a number (None counts as absent)."""
+    return all(mapping.get(k) is None or (isinstance(mapping[k], (int, float)) and not isinstance(mapping[k], bool))
+               for k in keys)
+
+
 def scan_opencode(since, db=None):
     """Use message-time usage, never whole-session totals filtered by last update."""
     db = db or _source("opencode")
@@ -390,6 +396,7 @@ def scan_opencode(since, db=None):
                 for message_id, session, raw, parent, stored_type in rows:
                     if message_id in seen:
                         continue
+                    seen.add(message_id)
                     try:
                         message = json.loads(raw)
                     except (ValueError, TypeError):
@@ -400,22 +407,28 @@ def scan_opencode(since, db=None):
                     role = (stored_type or message.get("type")) if table == "session_message" else message.get("role")
                     if role != "assistant":
                         continue
-                    seen.add(message_id)
                     tokens = message.get("tokens")
-                    if not isinstance(tokens, dict):
+                    if tokens is None:
                         out["diagnostics"]["missing_usage"] += 1
                         continue
-                    raw_cache = tokens.get("cache")
-                    cache = raw_cache if isinstance(raw_cache, dict) else {}
-                    raw_model = message.get("model")
-                    model_ref = raw_model if isinstance(raw_model, dict) else {}
+                    cache = tokens.get("cache") if isinstance(tokens, dict) else None
+                    model_ref = message.get("model")
+                    if (not isinstance(tokens, dict) or (cache is not None and not isinstance(cache, dict))
+                            or (model_ref is not None and not isinstance(model_ref, dict)
+                                and not message.get("modelID"))
+                            or not _numeric_fields(tokens, ("input", "output", "reasoning"))
+                            or not _numeric_fields(cache or {}, ("read", "write"))):
+                        out["diagnostics"]["invalid_records"] += 1
+                        continue
+                    cache = cache or {}
                     model_id = message.get("modelID")
-                    ref_id = model_ref.get("id")
+                    ref_dict = model_ref if isinstance(model_ref, dict) else {}
+                    ref_id = ref_dict.get("id")
                     model = (model_id if isinstance(model_id, str) and model_id else
                              ref_id if isinstance(ref_id, str) and ref_id else
-                             raw_model if isinstance(raw_model, str) and raw_model else None)
+                             model_ref if isinstance(model_ref, str) and model_ref else None)
                     provider_id = message.get("providerID")
-                    ref_provider = model_ref.get("providerID")
+                    ref_provider = ref_dict.get("providerID")
                     provider = (provider_id if isinstance(provider_id, str) and provider_id else
                                 ref_provider if isinstance(ref_provider, str) and ref_provider else None)
                     if model and provider and "/" not in model:
@@ -685,7 +698,7 @@ def render(report):
     # from its sort_keys JSON; a bundle's .txt and .json must agree to the byte.
     for name, data in sorted(report["harnesses"].items()):
         if data.get("status") not in ("ok", "partial"):
-            lines.append(name + ": " + data["status"] + " — " + str(data.get("error") or data.get("reason") or data.get("looked_in", "")))
+            lines.append(name + ": " + data["status"] + ": " + str(data.get("error") or data.get("reason") or data.get("looked_in", "")))
             continue
         if data.get("source") == "ccusage":
             lines.append("%s: %s tokens, read from ccusage" % (name, data["main"]["total"]))
@@ -723,12 +736,16 @@ def render(report):
     return "\n".join(lines)
 
 
-def main(argv=None):
+def build_parser():
     parser = argparse.ArgumentParser(prog="usage_scan.py", description=__doc__.splitlines()[0])
     parser.add_argument("--since", default="7d", help="window, e.g. 24h, 7d, 2w (default 7d)")
     parser.add_argument("--harness", choices=sorted(SOURCES), help="only this harness")
     parser.add_argument("--json", action="store_true", help="machine-readable")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
 
     report = collect(parse_since(args.since), args.harness)
     print(json.dumps(report, indent=1, sort_keys=True) if args.json else render(report))

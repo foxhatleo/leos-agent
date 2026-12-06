@@ -65,10 +65,11 @@ Modes:
   provably ours are `preserved`, even with `--force`. Keep routing config,
   handoffs, and user data. Run before removing the native plugin/source.
 
-Report changed, preserved, and failed targets accurately. Use `--force <path>`
-only for a specific conflicting or preserved file the user explicitly wants
-replaced; a bare `--force` replaces every conflict. Never work
-around a conflict by directly overwriting the file. Successful install/update
+Report changed, preserved, and failed targets accurately. Use
+`--force-path PATH` (repeatable) only for a specific conflicting file or
+preserved older copy the user explicitly wants replaced; `--force` replaces
+every conflict, but not a preserved copy. Never work around a conflict by
+directly overwriting the file. Successful install/update
 starts a bounded background price refresh unless LEOS_AGENT_PRICE_REFRESH=off;
 a network failure preserves the last catalog and does not invalidate installed
 files.

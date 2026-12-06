@@ -164,7 +164,7 @@ def cache_path():
 def _catalog_stamp(data):
     vals = [v for v in (data.get("fetched_at"), data.get("amended_at"))
             if isinstance(v, (int, float)) and not isinstance(v, bool)]
-    return max(vals) if vals else 0
+    return max(vals) if vals else float("-inf")
 
 
 def _read_catalog(path):
@@ -179,15 +179,14 @@ def _read_catalog(path):
 
 
 def load():
-    """Read without creating files. Newer bundled amendments beat stale local caches."""
-    local = _read_catalog(cache_path())
-    bundled = _read_catalog(BUNDLED)
-    if local and bundled:
-        return bundled if _catalog_stamp(bundled) > _catalog_stamp(local) else local
-    if local:
-        return local
-    if bundled:
-        return bundled
+    """Read without creating files. Newer local cache or bundled amendment wins."""
+    best = None
+    for path in (cache_path(), BUNDLED):
+        data = _read_catalog(path)
+        if data is not None and (best is None or _catalog_stamp(data) > _catalog_stamp(best)):
+            best = data
+    if best is not None:
+        return best
     return {"schema": 1, "source": SOURCE, "fetched_at": None, "models": []}
 
 
@@ -447,12 +446,16 @@ def refresh_background(force=False):
         pass
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("refresh", "show", "resolve"))
     parser.add_argument("model", nargs="?")
     parser.add_argument("--force", action="store_true")
-    args = parser.parse_args()
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
     try:
         if args.command == "refresh":
             print("refreshed" if refresh(args.force) else "fresh or refresh already running")

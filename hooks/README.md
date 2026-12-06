@@ -103,16 +103,19 @@ when Python still runs, and the module clears `LEOS_AGENT_CLAUDE_SPAWN_MOD` so
 the command guard decides later dispatches.
 
 One side decides each dispatch. On Claude Code 2.1.289 and later, where
-`agent.spawn` also covers teammates, `session.start` sets
-`LEOS_AGENT_CLAUDE_SPAWN_MOD` to the plugin root. When `CLAUDE_PLUGIN_ROOT`
-matches it in command hooks, the PreToolUse command guard passes Claude
-dispatches through without double-checking or double-logging them. Processes the
-Bash tool starts inherit `LEOS_AGENT_CLAUDE_SPAWN_MOD` without
-`CLAUDE_PLUGIN_ROOT`, so tests inside a session still run the guard. On earlier
-builds or when mods do not load (`disableAllHooks`, `allowManagedModsOnly`,
-`--safe-mode`), the command guard decides. Forks, workflow agents, and other
-plugins' own `$.agent.spawn` calls are left alone. Claude Code 2.1.250 and older
-reject this hooks file outright, so none of its hooks load there.
+`agent.spawn` also covers teammates, the module's `session.start` sets
+`LEOS_AGENT_CLAUDE_SPAWN_MOD` to the plugin root in the Claude Code process.
+Claude Code starts this plugin's command hooks with `CLAUDE_PLUGIN_ROOT` set to
+the same root; when the two agree, the PreToolUse command guard passes Claude
+dispatches through without correcting or logging them. Processes the Bash tool
+starts inherit the variable but not `CLAUDE_PLUGIN_ROOT`, so tests and manual
+runs inside a session still decide. On earlier builds the module clears the
+variable, and wherever mods do not load (`disableAllHooks`,
+`allowManagedModsOnly`, `--safe-mode`) nothing sets it, so the command guard
+decides. Forks, resumed agents (which keep the model they started on),
+workflow agents and other plugins' own `$.agent.spawn` calls pass through
+untouched. Claude Code 2.1.250 and older reject this hooks file outright, so
+none of its hooks load there.
 
 `claude plugin validate .` lists what the module hooks and calls;
 `claude plugin test .` runs `tests/claude/` against Claude Code's own engine.
