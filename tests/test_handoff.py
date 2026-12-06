@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "handoff.py"
@@ -80,3 +81,40 @@ class HandoffSafety(unittest.TestCase):
         removed = self.run_cli("rm", "flaky-auth-retry")
         self.assertEqual(removed.returncode, 0, removed.stderr)
         self.assertFalse(created.exists())
+
+    def test_limit_zero_and_non_utf8_and_root_cwd_and_iso_timestamps(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        import handoff
+        import state
+        self.run_cli("new", "alpha")
+        self.assertEqual(self.run_cli("list", "--limit", "0").stdout.strip(), "no handoffs")
+        self.assertEqual(self.run_cli("list", "--limit", "-2").stdout.strip(), "no handoffs")
+        # Non-UTF-8 file must not crash listing.
+        bad = self.root / "state" / "handoffs" / "bad-bytes.md"
+        bad.write_bytes(b"---\ncreated: 2026-10-01T12:00:00z\n---\n\xff\xfe\n# broken\n")
+        listed = self.run_cli("list", "--all")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        # Root cwd "/" matches child cwds.
+        root_note = self.root / "state" / "handoffs" / "from-root.md"
+        root_note.write_text("---\ncreated: 2026-10-01T12:00:00+0000\ncwd: /\n---\n# Root work\n", encoding="utf-8")
+        filtered = self.run_cli("list")
+        self.assertIn("from-root", filtered.stdout)
+        # Python 3.9 ISO shapes in age_of().
+        for stamp in ("2026-10-01T12:00:00z", "2026-10-01T12:00:00+0000", "2026-10-01T12:00:00.123456789Z"):
+            self.assertNotEqual(handoff.age_of(stamp), "?", stamp)
+        # state.py hardening: expanduser, empty/dot rejection, bare filename atomic_write.
+        with unittest.mock.patch.dict(os.environ, {"HOME": str(self.root / "h"), "LEOS_AGENT_LOCAL_PATH": "~/custom"}):
+            self.assertEqual(state._data_root(), str(self.root / "h" / "custom"))
+        for bad_name in ("", ".", "..", "a/b"):
+            with self.assertRaises(SystemExit):
+                state.state_file(bad_name)
+        bare_dir = self.root / "bare"
+        bare_dir.mkdir()
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(str(bare_dir))
+            with state._locked("bare.json"):
+                state.atomic_write("bare.json", {"ok": True})
+            self.assertEqual(state.load("bare.json"), {"ok": True})
+        finally:
+            os.chdir(old_cwd)

@@ -374,12 +374,98 @@ class TestAccountingRegressions(ScanCase):
         self.assertEqual(result["reported_cost_records"], 1)
         self.assertEqual(result["reported_cost_usd"], 0)
 
-    def test_reference_cost_keeps_unknown_cache_explicit(self):
+    def test_reference_cost_falls_back_missing_cache_rate_to_prompt_and_keeps_unknown_unpriced(self):
         catalog = {"models": [{"id": "anthropic/claude-sonnet-5", "pricing": {"prompt": "0.000003", "completion": "0.000015"}}]}
         buckets = {"main": {"input": 1000, "cache_read": 2000, "cache_write": 0, "output": 100}}
         result = self.scan.reference_cost("claude-sonnet-5", buckets, catalog)
-        self.assertAlmostEqual(result["minimum_usd"], 0.0045)
-        self.assertEqual(result["unpriced_tokens"], 2000)
+        self.assertAlmostEqual(result["minimum_usd"], 0.0105)
+        self.assertEqual(result["unpriced_tokens"], 0)
+        unknown = self.scan.reference_cost("private-local-model", buckets, catalog)
+        self.assertEqual(unknown["unpriced_tokens"], 3100)
+
+    def test_blank_lines_do_not_increment_invalid_records_and_merge_replaces_synthetic_model(self):
+        base = self.root / "projects" / "p"
+        first = assistant("r1", usage=usage(10, 0, 0, 1))
+        first["message"]["model"] = "<synthetic>"
+        second = assistant("r1", usage=usage(10, 0, 0, 50))
+        second["message"]["model"] = "claude-sonnet-5"
+        user_big = {"type": "user", "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "message": {"content": "x" * 10000}}
+        path = base / "sess.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n" + json.dumps(user_big) + "\n\n" + json.dumps(first) + "\n" + json.dumps(second) + "\n",
+                        encoding="utf-8")
+        data = self.scan.scan_claude(self.since, str(self.root / "projects"))
+        self.assertNotIn("invalid_records", data["diagnostics"])
+        self.assertIn("claude-sonnet-5", data["model_usage"])
+        self.assertNotIn("<synthetic>", data["model_usage"])
+        self.assertEqual(data["model_usage"]["claude-sonnet-5"]["main"]["output"], 50)
+
+    def test_codex_skips_old_files_and_ignores_pre_window_gaps(self):
+        old_stamp = "2020-01-01T00:00:00Z"
+        now_stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        rollout = self.write_jsonl(self.root / "sessions" / "rollout-mixed.jsonl", [
+            {"timestamp": old_stamp, "type": "event_msg", "payload": {
+                "type": "token_count", "info": {"total_token_usage": {"input_tokens": 100, "output_tokens": 10}}}},
+            {"timestamp": now_stamp, "type": "event_msg", "payload": {
+                "type": "token_count", "info": {"total_token_usage": {"input_tokens": 150, "output_tokens": 15},
+                                                "last_token_usage": {"input_tokens": 50, "output_tokens": 5}}}},
+        ])
+        data = self.scan.scan_codex(self.since, str(self.root / "sessions"))
+        self.assertEqual(data["buckets"]["main"].input, 50)
+        self.assertNotIn("missing_initial_delta", data["diagnostics"])
+        # File older than `since` is skipped via mtime without opening.
+        os.utime(rollout, (self.since - 100, self.since - 100))
+        skipped = self.scan.scan_codex(self.since, str(self.root / "sessions"))
+        self.assertEqual(skipped["buckets"]["main"].requests, 0)
+
+    def test_opencode_guards_malformed_fields_and_dedupes_missing_usage(self):
+        import sqlite3
+        db = self.root / "opencode-malformed.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute("CREATE TABLE session (id TEXT, parent_id TEXT)")
+        conn.execute("CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT)")
+        conn.execute("CREATE TABLE session_message (id TEXT, session_id TEXT, time_created INTEGER, type TEXT, data TEXT)")
+        conn.execute("INSERT INTO session VALUES ('s', NULL)")
+        now_ms = int(time.time() * 1000)
+        bad_shapes = {"type": "assistant", "model": "not-a-dict", "modelID": ["not-a-str"], "providerID": 99,
+                      "tokens": {"input": 10, "output": 5, "cache": ["not-a-dict"]}}
+        no_tokens = {"type": "assistant"}
+        conn.execute("INSERT INTO session_message VALUES (?,?,?,?,?)", ("m1", "s", now_ms, None, json.dumps(bad_shapes)))
+        conn.execute("INSERT INTO session_message VALUES (?,?,?,?,?)", ("m2", "s", now_ms, "assistant", json.dumps(no_tokens)))
+        conn.execute("INSERT INTO message VALUES (?,?,?,?)", ("m2", "s", now_ms, json.dumps({"role": "assistant"})))
+        conn.commit()
+        conn.close()
+        result = self.scan.scan_opencode(self.since, str(db))
+        self.assertEqual(result["buckets"]["main"].input, 10)
+        self.assertEqual(result["diagnostics"]["missing_usage"], 1)
+
+    def test_claude_per_request_pricing_avoids_artificial_override_range_and_prices_1h_cache(self):
+        catalog = {"schema": 1, "source": "test", "fetched_at": 0, "models": [{
+            "id": "anthropic/claude-haiku-5.5",
+            "pricing": {"prompt": "0.0000001", "completion": "0.0000005",
+                        "input_cache_read": "0.00000001", "input_cache_write": "0.000000125",
+                        "input_cache_write_1h": "0.0000002",
+                        "overrides": [{"min_prompt_tokens": 100000, "prompt": "0.0000005",
+                                       "completion": "0.0000025", "input_cache_read": "0.00000005",
+                                       "input_cache_write": "0.000000625", "input_cache_write_1h": "0.000001"}]},
+        }]}
+        claude = self.root / "home" / ".claude"
+        rec = assistant("r1", usage={
+            "input_tokens": 1000, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 1000,
+            "cache_creation": {"ephemeral_1h_input_tokens": 600, "ephemeral_5m_input_tokens": 400},
+            "output_tokens": 100,
+        })
+        rec["message"]["model"] = "claude-haiku-5.5"
+        self.write_jsonl(claude / "projects" / "p" / "s.jsonl", [rec])
+        with mock.patch.dict(self.scan.SOURCES, {k: str(self.root / "absent" / k) for k in self.scan.SOURCES}), \
+                mock.patch.dict(self.scan.SOURCES, {"claude": str(claude / "projects")}):
+            report = self.scan.collect(self.since, "claude", catalog=catalog)
+        cost = report["harnesses"]["claude"]["reference_cost"]["claude-haiku-5.5"]
+        expected = 1000 * 1e-7 + 400 * 1.25e-7 + 600 * 2e-7 + 100 * 5e-7
+        self.assertAlmostEqual(cost["minimum_usd"], expected)
+        self.assertAlmostEqual(cost["maximum_usd"], expected)
+        self.assertNotIn("_requests", report["harnesses"]["claude"])
 
     def test_synthetic_rows_are_internal_not_an_unknown_model(self):
         """Claude Code writes `<synthetic>` assistant rows for its own bookkeeping.
@@ -447,6 +533,13 @@ class TestTimestampsAndSources(ScanCase):
         defaults = self.scan.source_paths({}, home)
         self.assertEqual(defaults["hermes"], os.path.join(home, ".hermes"))
         self.assertEqual(defaults["pi"], os.path.join(home, ".pi", "agent", "sessions"))
+        tilde_db = self.scan.source_paths({"OPENCODE_DB": "~/sub/oc.db"}, home)
+        self.assertEqual(tilde_db["opencode"], os.path.join(os.environ["HOME"], "sub", "oc.db"))
+        # Dynamic _source() picks up post-import env changes when SOURCES is unpatched.
+        claude_dir = self.root / "dynamic-claude"
+        self.write_jsonl(claude_dir / "projects" / "p" / "s.jsonl", [assistant("r1")])
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_dir)}):
+            self.assertIsNotNone(self.scan.scan_claude(self.since))
 
 
 class TestAdvisorAndCompression(ScanCase):
@@ -488,6 +581,28 @@ class TestAdvisorAndCompression(ScanCase):
         with mock.patch.dict(self.scan.SOURCES, {"claude": str(claude / "projects")}):
             report = self.scan.collect(self.since, "claude")
         self.assertNotIn("output_compression", report["harnesses"]["claude"])
+
+    def test_disabled_rtk_plugin_and_oversized_settings_and_invalid_matcher_are_safe(self):
+        import settings_probe
+        claude = self.root / "home" / ".claude"
+        plugin = self.root / "rtk-plugin"
+        (plugin / "hooks").mkdir(parents=True)
+        (plugin / "hooks" / "hooks.json").write_text(json.dumps({"hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook claude"}]}]}}))
+        (claude / "plugins").mkdir(parents=True)
+        (claude / "plugins" / "installed_plugins.json").write_text(
+            json.dumps({"plugins": {"rtk@market": [{"scope": "user", "installPath": str(plugin)}]}}))
+        (claude / "settings.json").write_text(json.dumps({"enabledPlugins": {"rtk@market": False}}))
+        probe = settings_probe.output_compressors("claude")
+        self.assertFalse(probe["configured"])
+        self.assertIsNone(self.scan.output_compression("claude"))
+
+        big = self.root / "big.json"
+        big.write_bytes(b"{" + b" " * (2 * 1024 * 1024 + 10) + b"}")
+        data, problem = settings_probe.read_json(str(big))
+        self.assertIsNone(data)
+        self.assertEqual(problem, "too large")
+        self.assertIsNone(settings_probe.matcher_covers("[unclosed", "Bash"))
 
 
 class TestSkillCost(unittest.TestCase):

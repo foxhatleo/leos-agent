@@ -65,16 +65,19 @@ def project_roots(start=None):
         here = parent
 
 
-def read_json(path):
+def read_json(path, max_bytes=2 * 1024 * 1024):
     """(object, problem). A missing file is (None, None), never an error."""
     try:
-        with open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
+        with open(path, "rb") as handle:
+            raw = handle.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            return None, "too large"
+        data = json.loads(raw.decode("utf-8"))
     except (FileNotFoundError, NotADirectoryError):
         return None, None
     except OSError:
         return None, "unreadable"
-    except ValueError:
+    except (UnicodeDecodeError, ValueError):
         return None, "invalid JSON"
     return (data, None) if isinstance(data, dict) else (None, "not a JSON object")
 
@@ -227,7 +230,7 @@ def output_compressors(harness, env=None, home=None, project=None, managed_dirs=
                     found.append(dict(source, tool="rtk", matcher=clean(matcher, 60) if matcher is not None else None,
                                       rewrites_bash=matcher_covers(matcher, "Bash") is not False,
                                       receives_dispatch_calls=True if any(covers) else (None if None in covers else False)))
-                elif matcher_covers(matcher, "Bash") is not False:
+                elif source.get("enabled") is not False and matcher_covers(matcher, "Bash") is not False:
                     other += 1
     elif harness in ("codex", "cursor"):
         event = "PreToolUse" if harness == "codex" else "preToolUse"
@@ -247,8 +250,9 @@ def output_compressors(harness, env=None, home=None, project=None, managed_dirs=
             "hermes": [os.path.join(config, "plugins", "rtk-rewrite")],
         }.get(harness, [])
         found = [{"path": path, "tool": "rtk"} for path in candidates if os.path.exists(path)]
-    result = {"configured": bool(found), "found": found}
-    if found:
+    active = [item for item in found if item.get("enabled") is not False]
+    result = {"configured": bool(active), "found": found}
+    if active:
         result["interaction"] = INTERACTION.get(harness, INTERACTION["other"])
     if other:
         result["other_bash_pretooluse_hooks"] = other

@@ -303,6 +303,102 @@ class SymlinkAndCleanup(unittest.TestCase):
             self.assertTrue((root / "agents").is_dir(), "it existed before the install")
             self.assertFalse((root / "skills").exists())
 
+    def test_bytes_to_symlink_rollback_restores_regular_file_without_touching_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            victim = root / "victim.md"
+            victim.write_bytes(b"untouched\n")
+            target = root / "config.md"
+            target.write_bytes(b"original\n")
+            target.chmod(0o640)
+            backup = root / "backup.json"
+            tx = transaction.Transaction(backup)
+            tx.stage(target, transaction.Symlink(str(victim)))
+            tx.commit()
+            self.assertTrue(target.is_symlink())
+            self.assertEqual(transaction.rollback(backup), 1)
+            self.assertFalse(target.is_symlink())
+            self.assertEqual(target.read_bytes(), b"original\n")
+            self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+            self.assertEqual(victim.read_bytes(), b"untouched\n")
+
+    def test_preexisting_file_mode_is_preserved_when_staging_new_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            a, b = root / "a", root / "b"
+            a.write_bytes(b"old")
+            a.chmod(0o640)
+            backup = root / "backup.json"
+            tx = transaction.Transaction(backup)
+            tx.stage(a, b"new", mode=0o755)
+            tx.stage(b, b"new")
+            real = transaction.replace
+            def fail(path, data, mode=0o600):
+                if path == b:
+                    raise OSError("boom")
+                return real(path, data, mode)
+            with patch.object(transaction, "replace", side_effect=fail), self.assertRaises(OSError):
+                tx.commit()
+            self.assertEqual(a.read_bytes(), b"old")
+            self.assertEqual(a.stat().st_mode & 0o777, 0o640)
+
+            tx = transaction.Transaction(backup)
+            tx.stage(a, b"new", mode=0o755)
+            tx.commit()
+            self.assertEqual(a.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(transaction.rollback(backup), 1)
+            self.assertEqual(a.read_bytes(), b"old")
+            self.assertEqual(a.stat().st_mode & 0o777, 0o640)
+
+    def test_restaging_back_to_original_clears_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            a = root / "a"
+            a.write_bytes(b"original")
+            tx = transaction.Transaction(root / "backup.json")
+            tx.stage(a, b"changed")
+            self.assertEqual(len(tx.changes), 1)
+            tx.stage(a, b"original")
+            self.assertEqual(tx.changes, {})
+            tx.commit()
+            self.assertFalse((root / "backup.json").exists())
+
+    def test_failed_commit_prunes_newly_created_empty_parent_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            existing = root / "existing"
+            existing.mkdir()
+            a = existing / "a.md"
+            b = root / "created" / "deep" / "b.md"
+            c = root / "fail" / "c.md"
+            tx = transaction.Transaction(root / "backup.json")
+            tx.stage(a, b"1")
+            tx.stage(b, b"2")
+            tx.stage(c, b"3")
+            real = transaction.replace
+            def fail(path, data, mode=0o600):
+                if path == c:
+                    raise OSError("disk full")
+                return real(path, data, mode)
+            with patch.object(transaction, "replace", side_effect=fail), self.assertRaises(OSError):
+                tx.commit()
+            self.assertTrue(existing.is_dir())
+            self.assertFalse((root / "created").exists())
+            self.assertFalse((root / "fail").exists())
+
+    def test_directory_snapshot_and_malformed_backup_raise_transaction_error(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            d = root / "subdir"
+            d.mkdir()
+            with self.assertRaises(transaction.TransactionError):
+                transaction.snapshot(d)
+            bad = root / "bad.json"
+            bad.write_text(json.dumps({"schema": 1, "files": [{"path": str(root / "x")}]}))
+            with self.assertRaises(transaction.TransactionError):
+                transaction.rollback(bad)
+
 
 if __name__ == "__main__":
     unittest.main()

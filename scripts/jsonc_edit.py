@@ -64,19 +64,35 @@ def clean(text, trailing=True):
             i += 1
             continue
         if source[i] == ",":
+            prev = i - 1
+            while prev >= 0 and source[prev].isspace():
+                prev -= 1
             end = i + 1
             while end < len(source) and source[end].isspace():
                 end += 1
-            if end < len(source) and source[end] in "]}":
+            if prev >= 0 and source[prev] not in "[{,:" and end < len(source) and source[end] in "]}":
                 out[i] = " "
         i += 1
     return "".join(out)
 
 
+def _reject_constant(value):
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _reject_duplicate_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"configuration has a duplicate key: {key!r}")
+        obj[key] = value
+    return obj
+
+
 def properties(text):
     source = clean(text)
-    decoder = json.JSONDecoder()
-    root = json.loads(source)
+    decoder = json.JSONDecoder(parse_constant=_reject_constant)
+    root = json.loads(source, parse_constant=_reject_constant, object_pairs_hook=_reject_duplicate_keys)
     if not isinstance(root, dict):
         raise ValueError("configuration must be an object")
     i = source.index("{") + 1
