@@ -14,7 +14,8 @@ export function pluginRoot(moduleUrl) {
   return fileURLToPath(new URL('.', moduleUrl));
 }
 
-export function runPython(root, harness, script, args = [], event = {}, timeout = 10000) {
+export function runPython(root, harness, script, args = [], event = {}, timeout = 10000, options = {}) {
+  const unref = Boolean(options?.unref);
   return new Promise((resolve) => {
     let child;
     let timer;
@@ -27,23 +28,31 @@ export function runPython(root, harness, script, args = [], event = {}, timeout 
     };
     try {
       child = spawn('python3', [join(root, 'scripts', script), ...args], {
-        stdio: ['pipe', 'pipe', 'pipe'],
+        stdio: unref ? 'ignore' : ['pipe', 'pipe', 'pipe'],
+        detached: unref,
         env: { ...process.env, LEOS_AGENT_HARNESS: harness },
       });
     } catch { return finish(null); }
     let stdout = '';
     let stderr = '';
-    timer = setTimeout(() => { child.kill('SIGKILL'); finish(null); }, timeout);
-    child.stdout.on('data', (chunk) => {
-      stdout += chunk;
-      if (stdout.length > 1024 * 1024) { child.kill('SIGKILL'); finish(null); }
-    });
-    child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-4096); });
-    for (const stream of [child.stdin, child.stdout, child.stderr]) stream.on('error', () => {});
+    timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} finish(null); }, timeout);
+    if (unref) {
+      child.unref?.();
+      timer.unref?.();
+    } else {
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk;
+        if (stdout.length > 1024 * 1024) { child.kill('SIGKILL'); finish(null); }
+      });
+      child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-4096); });
+      for (const stream of [child.stdin, child.stdout, child.stderr]) stream.on('error', () => {});
+    }
     child.on('error', () => finish(null));
     child.on('close', (code) => finish({ code, stdout, stderr }));
-    try { child.stdin.end(JSON.stringify(event)); }
-    catch { child.kill('SIGKILL'); finish(null); }
+    if (!unref) {
+      try { child.stdin.end(JSON.stringify(event)); }
+      catch { child.kill('SIGKILL'); finish(null); }
+    }
   });
 }
 

@@ -14,22 +14,11 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "^(spawn_agent|Agent|collaborationspawn_agent)$",
+        "matcher": "^(spawn_agent|collaborationspawn_agent)$",
         "hooks": [
           {
             "type": "command",
             "command": "LEOS_AGENT_HARNESS=codex python3 \"${PLUGIN_ROOT}/scripts/dispatch_guard.py\"",
-            "timeout": 10
-          }
-        ]
-      }
-    ],
-    "SubagentStop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "LEOS_AGENT_HARNESS=codex python3 \"${PLUGIN_ROOT}/scripts/observe_agent.py\"",
             "timeout": 10
           }
         ]

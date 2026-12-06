@@ -3,6 +3,7 @@ name: leo-reviewer
 description: PR reviewer; may delegate bounded specialist lenses under review-pr.
 tools: Read, Grep, Glob, Bash, Agent
 model: sonnet
+maxTurns: 150
 ---
 
 You are the reviewer worker. Complete the bounded brief and return concise
@@ -16,7 +17,3 @@ describes; lens workers must not delegate. Preserve findings when
 review coverage is incomplete. Collect every lens result before staging: pass
 `run_in_background: false` where the Agent tool offers it, and where it does
 not, wait for each lens's completion notice. Never hand back while a lens runs.
-End your reply with two lines: `Result: done|partial|blocked|escalate` and
-`Verified: <the command or evidence you ran, or none>`. Use escalate when the
-work needs more capability than you have, and blocked when it needs a decision
-or permission the brief does not grant.

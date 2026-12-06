@@ -4,15 +4,12 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { register } from '../../hooks/claude-spawn.js';
+import { register, coversEverySpawn, guardEvent } from '../../hooks/claude-spawn.js';
 
 const root = resolve(import.meta.dirname, '../..');
 const sandbox = mkdtempSync(join(tmpdir(), 'leo claude spawn '));
 test.after(() => rmSync(sandbox, { recursive: true, force: true }));
 
-// The Claude Code process environment the mod and its command hooks share.
-// Every harness config root points into the sandbox; inherited routing
-// overrides are dropped so they cannot leak into a decision.
 const baseEnv = { ...process.env };
 for (const name of ['CLAUDE_CODE_SUBAGENT_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL_FORCE', 'LEOS_AGENT_DISPATCH_GUARD',
   'LEOS_AGENT_CLAUDE_SPAWN_MOD', 'LEOS_AGENT_HARNESS', 'CLAUDE_PLUGIN_ROOT']) delete baseEnv[name];
@@ -34,21 +31,12 @@ const preToolUseCommands = () => JSON.parse(readFileSync(join(root, 'hooks/hooks
   .filter((entry) => new RegExp(`^(?:${entry.matcher})$`).test('Agent'))
   .flatMap((entry) => entry.hooks.map((hook) => hook.command));
 
-// Each agent definition's `model` as Claude Code 2.1.296 has it: Explore and
-// Plan are built in as `inherit`, general-purpose and claude name none, and the
-// leo tiers carry theirs in frontmatter.
 const DEFINED = { Explore: 'inherit', Plan: 'inherit' };
 for (const file of readdirSync(join(root, 'agents')).filter((name) => name.endsWith('.md'))) {
   const model = /^model:\s*(\S+)/m.exec(readFileSync(join(root, 'agents', file), 'utf8'))?.[1];
   if (model) DEFINED[`leos-agent:${file.slice(0, -3)}`] = model;
 }
 
-/**
- * The model a spawn settles on, in Claude Code 2.1.296's order: the spawn's own
- * model, then the definition's, then CLAUDE_CODE_SUBAGENT_MODEL (trimmed; empty
- * or `inherit` is unset), then the parent. With CLAUDE_CODE_SUBAGENT_MODEL_FORCE
- * on, the setting, or else the parent, replaces the first two.
- */
 function childModel(input, env) {
   const setting = env.CLAUDE_CODE_SUBAGENT_MODEL?.trim();
   const fallback = setting && setting !== 'inherit' ? setting : input.parentModel;
@@ -59,19 +47,11 @@ function childModel(input, env) {
 
 let counter = 0;
 
-/**
- * Claude Code as observed on 2.1.296: session.start runs before the first
- * prompt; an Agent call runs the plugin's PreToolUse command hooks (whose
- * updatedInput must satisfy the Agent schema's model enum, and whose exit 2
- * refuses the call), then raises agent.spawn with the deeply frozen input
- * below, and the child runs on whatever model agent.spawn settled.
- */
 function claudeCode({ env = {}, loadMod = true, root: pluginRoot = root, run, version = '2.1.296', prices } = {}) {
   const storage = join(sandbox, `data-${++counter}`);
   const work = join(sandbox, `work-${counter}`);
   mkdirSync(work, { recursive: true });
   if (prices) {
-    // The price cache the guard reads before the bundled catalog.
     mkdirSync(storage, { recursive: true });
     writeFileSync(join(storage, 'model-prices.json'), JSON.stringify(prices));
   }
@@ -119,46 +99,49 @@ function claudeCode({ env = {}, loadMod = true, root: pluginRoot = root, run, ve
     return step(0)(e);
   };
   const engine = { plugin: 'engine', tier: 'core' };
-  // The bottom of agent.spawn: pinned fields must arrive as raised.
   const spawnWith = (raised, origin = engine) => chain('agent.spawn', raised, async (input) => {
     for (const key of PINNED) assert.deepEqual(input[key], raised[key], `pinned ${key} was rewritten`);
     return { model: childModel(input, processEnv), agentId: `a${counter}` };
   }, origin).then((result) => (result.deny ? { refused: result.deny, by: 'agent.spawn' } : { child: result.model }));
 
+  const runPreToolUse = (toolInput, { parentModel = 'claude-sonnet-5', toolUseId = `toolu_${counter}` } = {}) => {
+    const transcript = join(work, 'transcript.jsonl');
+    writeFileSync(transcript, `${JSON.stringify({ type: 'assistant', message: { model: parentModel } })}\n`);
+    let input = { description: 'probe', ...toolInput };
+    for (const command of preToolUseCommands()) {
+      const hook = spawnSync('sh', ['-c', command], { cwd: work, encoding: 'utf8', timeout: 10000,
+        env: { ...processEnv, CLAUDE_PLUGIN_ROOT: root },
+        input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'session-1', transcript_path: transcript,
+          cwd: work, permission_mode: 'default', tool_name: 'Agent', tool_input: input, tool_use_id: toolUseId }) });
+      if (hook.status === 2) return { refused: hook.stderr.trim(), by: 'PreToolUse' };
+      const updated = hook.status === 0 && hook.stdout.trim()
+        ? JSON.parse(hook.stdout).hookSpecificOutput?.updatedInput : undefined;
+      if (updated) {
+        if (updated.model !== undefined && !ALIASES.includes(updated.model)) {
+          return { refused: 'PreToolUse hook for Agent returned updatedInput that failed schema validation', by: 'schema' };
+        }
+        input = updated;
+      }
+    }
+    const spawn = { tool_use_id: toolUseId, prompt: input.prompt, description: input.description,
+      subagentType: input.subagent_type ?? 'general-purpose', provider: { plugin: 'engine', tier: 'core' },
+      parentModel, permissionMode: 'default', background: true, fork: false };
+    if (input.model) spawn.model = input.model;
+    return spawn;
+  };
+
   return {
-    processEnv, debug, runs,
+    processEnv, debug, runs, storage,
     rows: () => {
       const path = join(storage, 'dispatch.jsonl');
       return existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n').map((line) => JSON.parse(line)) : [];
     },
     start: () => chain('session.start', { cwd: work, surface: null, isInteractive: false }, async () => undefined, engine),
-    /** One Agent call from the model. Resolves `{ child }` (the model it ran on) or `{ refused }`. */
-    agentCall: async (toolInput, { parentModel = 'claude-sonnet-5', toolUseId = `toolu_${counter}` } = {}) => {
-      const transcript = join(work, 'transcript.jsonl');
-      writeFileSync(transcript, `${JSON.stringify({ type: 'assistant', message: { model: parentModel } })}\n`);
-      let input = { description: 'probe', ...toolInput };
-      for (const command of preToolUseCommands()) {
-        const hook = spawnSync('sh', ['-c', command], { cwd: work, encoding: 'utf8', timeout: 10000,
-          env: { ...processEnv, CLAUDE_PLUGIN_ROOT: root },
-          input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'session-1', transcript_path: transcript,
-            cwd: work, permission_mode: 'default', tool_name: 'Agent', tool_input: input, tool_use_id: toolUseId }) });
-        if (hook.status === 2) return { refused: hook.stderr.trim(), by: 'PreToolUse' };
-        const updated = hook.status === 0 && hook.stdout.trim()
-          ? JSON.parse(hook.stdout).hookSpecificOutput?.updatedInput : undefined;
-        if (updated) {
-          if (updated.model !== undefined && !ALIASES.includes(updated.model)) {
-            return { refused: 'PreToolUse hook for Agent returned updatedInput that failed schema validation', by: 'schema' };
-          }
-          input = updated;
-        }
-      }
-      const spawn = { tool_use_id: toolUseId, prompt: input.prompt, description: input.description,
-        subagentType: input.subagent_type ?? 'general-purpose', provider: { plugin: 'engine', tier: 'core' },
-        parentModel, permissionMode: 'default', background: true, fork: false };
-      if (input.model) spawn.model = input.model;
-      return spawnWith(spawn);
+    preToolUse: runPreToolUse,
+    agentCall: async (toolInput, opts = {}) => {
+      const result = runPreToolUse(toolInput, opts);
+      return result.refused ? result : spawnWith(result);
     },
-    /** agent.spawn alone, as raised for a teammate, a fork, a workflow agent or a plugin's $.agent.spawn. */
     spawn: spawnWith,
   };
 }
@@ -181,8 +164,8 @@ test('with the mod live, agent.spawn makes the one decision and the command guar
   assert.deepEqual(outcome, { child: 'haiku' });
   const rows = cc.rows();
   assert.equal(rows.length, 1);
-  assert.equal(rows[0].decision, 'correct');
-  assert.equal(rows[0].reason, 'explicit-tier-default');
+  assert.equal(rows[0].decision, 'allow');
+  assert.equal(rows[0].reason, 'within-ceiling');
   assert.equal(rows[0].harness, 'claude');
   assert.equal(rows[0].call_id, 'toolu_one');
   assert.equal(cc.runs.length, 1);
@@ -201,7 +184,6 @@ test('each dispatch ends on the same model with one row whichever side decides',
     await modded.start();
     const viaSpawn = await modded.agentCall(input, { parentModel });
     for (const without of [claudeCode({ loadMod: false }), claudeCode()]) {
-      // claudeCode() without start(): the module loaded but session.start never ran.
       const viaPreToolUse = await without.agentCall(input, { parentModel });
       assert.deepEqual(viaSpawn, viaPreToolUse, JSON.stringify(input));
       const [a, b] = [modded.rows(), without.rows()];
@@ -215,10 +197,9 @@ test('each dispatch ends on the same model with one row whichever side decides',
   }
 });
 
-test('before agent.spawn covers teammates the command guard keeps deciding alone', async () => {
+test('before agent.spawn covers teammates and prerelease versions, the command guard keeps deciding alone', async () => {
   const input = { subagent_type: 'general-purpose', model: 'opus', prompt: 'Investigate' };
-  for (const version of ['2.1.288', '2.1.280-dev.20260920.t101500.sha1a2b3c4', null]) {
-    // A value inherited from a parent Claude Code process is cleared, not trusted.
+  for (const version of ['2.1.288', '2.1.289-alpha.1', '2.1.280-dev.20260920.t101500.sha1a2b3c4', null]) {
     const cc = claudeCode({ version, env: { LEOS_AGENT_CLAUDE_SPAWN_MOD: root } });
     await cc.start();
     assert.equal(cc.processEnv.LEOS_AGENT_CLAUDE_SPAWN_MOD, undefined, String(version));
@@ -226,7 +207,9 @@ test('before agent.spawn covers teammates the command guard keeps deciding alone
     assert.equal(cc.runs.length, 0);
     assert.equal(cc.rows().length, 1);
   }
-  for (const version of ['2.1.289', '2.1.300', '2.2.0', '3.0.0']) {
+  assert.equal(coversEverySpawn('2.1.289-alpha.1'), false);
+  assert.equal(coversEverySpawn('2.1.290-alpha.1'), true);
+  for (const version of ['2.1.289', '2.1.290-alpha.1', '2.1.300', '2.2.0', '3.0.0']) {
     const cc = claudeCode({ version });
     await cc.start();
     assert.equal(cc.processEnv.LEOS_AGENT_CLAUDE_SPAWN_MOD, root, version);
@@ -234,16 +217,14 @@ test('before agent.spawn covers teammates the command guard keeps deciding alone
 });
 
 test('a process the session\'s Bash tool starts still gets the guard\'s own decision', async () => {
-  // Gates and manual runs inside a session inherit the marker but not
-  // CLAUDE_PLUGIN_ROOT, which Claude Code gives only to the plugin's own hooks.
   const cc = claudeCode();
   await cc.start();
   const run = spawnSync('python3', [join(root, 'scripts/dispatch_guard.py')], { encoding: 'utf8',
     env: { ...cc.processEnv, LEOS_AGENT_HARNESS: 'claude' },
     input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Agent', tool_use_id: 'toolu_bash',
-      tool_input: { subagent_type: 'leos-agent:leo-cheap', prompt: 'x' } }) });
+      parent_model: 'claude-sonnet-5', tool_input: { subagent_type: 'general-purpose', model: 'opus', prompt: 'x' } }) });
   assert.equal(run.status, 0);
-  assert.ok(JSON.parse(run.stdout).hookSpecificOutput.updatedInput.model);
+  assert.equal(JSON.parse(run.stdout).hookSpecificOutput.updatedInput.model, 'sonnet');
   assert.equal(cc.rows().length, 1);
 });
 
@@ -298,50 +279,65 @@ test('an unavailable or broken guard fails open and hands later dispatches to th
     assert.deepEqual(await cc.spawn(spawn), { child: 'opus' });
     assert.equal(cc.debug.length, 1);
     assert.equal(cc.debug[0].options?.to, 'debug');
-    // Python never ran, so there is no row to write.
     assert.equal(cc.rows().length, 0);
     assert.equal(cc.processEnv.LEOS_AGENT_CLAUDE_SPAWN_MOD, undefined);
   }
 });
 
-test('a decision the guard could not give leaves an error row, and the command guard decides the next one', async () => {
-  let broken = true;
+test('parallel sibling whose PreToolUse skipped is still guarded after standDown, while next-turn PreToolUse is not doubled', async () => {
+  let failCall = 'toolu_p1';
   const cc = claudeCode({
     run: async (argv, init = {}) => {
-      if (broken && argv.includes('--json')) return { exitCode: 0, stdout: 'not json', stderr: '' };
+      if (argv.includes('--json') && init.stdin && JSON.parse(init.stdin).tool_use_id === failCall) {
+        return { exitCode: 0, stdout: 'not json', stderr: '' };
+      }
       const child = spawnSync(argv[0], argv.slice(1), { input: init.stdin, encoding: 'utf8', timeout: 30000,
         env: { ...cc.processEnv, ...init.env } });
       return { exitCode: child.status ?? 1, stdout: child.stdout, stderr: child.stderr };
     },
   });
   await cc.start();
-  const first = await cc.agentCall({ subagent_type: 'general-purpose', model: 'opus', prompt: 'Investigate' });
-  assert.deepEqual(first, { child: 'opus' });
-  assert.deepEqual(cc.rows().map((row) => [row.decision, row.reason, row.error_type]),
-    [['error', 'spawn-mod-failed', 'SyntaxError']]);
-  broken = false;
-  // The command guard now caps the over-ceiling request itself and logs it.
-  const second = await cc.agentCall({ subagent_type: 'general-purpose', model: 'opus', prompt: 'Investigate' });
-  assert.deepEqual(second, { child: 'sonnet' });
-  assert.deepEqual(cc.rows().slice(1).map((row) => [row.decision, row.reason]), [['correct', 'over-ceiling']]);
+  // Two parallel Agent calls run PreToolUse while the mod is live (both skipped).
+  const s1 = cc.preToolUse({ subagent_type: 'general-purpose', model: 'opus', prompt: 'A' }, { toolUseId: 'toolu_p1' });
+  const s2 = cc.preToolUse({ subagent_type: 'general-purpose', model: 'opus', prompt: 'B' }, { toolUseId: 'toolu_p2' });
+  assert.equal(cc.rows().length, 0);
+  // First sibling fails and triggers standDown().
+  assert.deepEqual(await cc.spawn(s1), { child: 'opus' });
+  assert.equal(cc.processEnv.LEOS_AGENT_CLAUDE_SPAWN_MOD, undefined);
+  // Second parallel sibling was skipped by PreToolUse, so agent.spawn MUST still cap it!
+  assert.deepEqual(await cc.spawn(s2), { child: 'sonnet' });
+  assert.deepEqual(cc.rows().map((r) => [r.decision, r.call_id ?? null]), [
+    ['error', null],
+    ['correct', 'toolu_p2'],
+  ]);
+  // Next turn: PreToolUse runs after standDown, decides and logs toolu_p3 once; agent.spawn does not double-log.
+  failCall = null;
+  const third = await cc.agentCall({ subagent_type: 'general-purpose', model: 'opus', prompt: 'C' }, { toolUseId: 'toolu_p3' });
+  assert.deepEqual(third, { child: 'sonnet' });
+  assert.equal(cc.rows().filter((r) => r.call_id === 'toolu_p3').length, 1);
 });
 
-test('an unforced CLAUDE_CODE_SUBAGENT_MODEL runs agents that name no model, capped at the parent', async () => {
+test('guardEvent forwards agent_id and transcript_path when present', () => {
+  const sent = guardEvent({
+    tool_use_id: 't1', subagentType: 'leos-agent:leo-lens', prompt: 'p', description: 'd',
+    parentModel: 'claude-sonnet-5', parentAgentId: 'rev1', transcript_path: '/t.jsonl',
+  }, { id: 's1', cwd: '/w' });
+  assert.equal(sent.agent_id, 'rev1');
+  assert.equal(sent.transcript_path, '/t.jsonl');
+});
+
+test('an unforced CLAUDE_CODE_SUBAGENT_MODEL runs unpinned agents capped at the parent, leaving Explore and leo-cheap untouched', async () => {
   const cases = [
-    // The setting, the model's Agent call, the parent, the model the child runs on, the row's reason.
     ['haiku', { subagent_type: 'general-purpose', prompt: 'List the files' }, 'claude-opus-5-5', 'haiku', 'subagent-model-setting'],
     ['haiku', { prompt: 'List the files' }, 'claude-opus-5-5', 'haiku', 'subagent-model-setting'],
     ['opus', { subagent_type: 'general-purpose', prompt: 'Review the diff' }, 'claude-sonnet-5', 'sonnet', 'over-ceiling'],
     ['opus', { subagent_type: 'claude', prompt: 'Review the diff' }, 'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
       'sonnet', 'over-ceiling'],
-    // A definition outranks the setting: Explore inherits, so it gets the standard tier.
-    ['haiku', { subagent_type: 'Explore', prompt: 'Find the parser' }, 'claude-opus-5-5', 'sonnet', 'explicit-tier-default'],
+    ['haiku', { subagent_type: 'Explore', prompt: 'Find the parser' }, 'claude-opus-5-5', 'claude-opus-5-5', 'inherits-parent'],
     ['opus', { subagent_type: 'leos-agent:leo-cheap', prompt: 'Rename a symbol' }, 'claude-sonnet-5', 'haiku',
-      'explicit-tier-default'],
+      'within-ceiling'],
   ];
   for (const [setting, input, parentModel, child, reason] of cases) {
-    // A settings file's env is in the Claude Code process environment, which
-    // both the command hooks and the mod's process.run inherit.
     const env = { CLAUDE_CODE_SUBAGENT_MODEL: setting };
     const modded = claudeCode({ env });
     await modded.start();
@@ -355,14 +351,11 @@ test('an unforced CLAUDE_CODE_SUBAGENT_MODEL runs agents that name no model, cap
 });
 
 test('under a parent with no alias an over-ceiling model is dropped, so an inheriting agent runs on the parent', async () => {
-  // A priced Claude parent whose ID names no family: Agent has no alias to cap at.
   const bundled = JSON.parse(readFileSync(join(root, 'payload/model-prices.json'), 'utf8'));
   const prices = { ...bundled, models: [...bundled.models,
     { id: 'anthropic/claude-mythos-preview', pricing: { prompt: '0.000001', completion: '0.000005' } }] };
   const parentModel = 'claude-mythos-preview';
   const cases = [
-    // leo-lens is defined as `inherit`; dropping its model keeps it read-only, where
-    // the guard once refused it and pointed at the writable leo-parent.
     [{ subagent_type: 'leos-agent:leo-lens', model: 'opus', prompt: 'Lens: the auth paths' }, 'over-ceiling'],
     [{ subagent_type: 'leos-agent:leo-lens', prompt: 'Lens: the auth paths' }, 'inherits-parent'],
     [{ subagent_type: 'general-purpose', model: 'opus', prompt: 'Investigate' }, 'over-ceiling'],
@@ -382,6 +375,6 @@ test('under a parent with no alias an over-ceiling model is dropped, so an inher
 test('LEOS_AGENT_DISPATCH_GUARD=off turns the spawn path off too', async () => {
   const cc = claudeCode({ env: { LEOS_AGENT_DISPATCH_GUARD: 'off' } });
   await cc.start();
-  assert.deepEqual(await cc.agentCall({ subagent_type: 'general-purpose', model: 'opus', prompt: 'x' }), { child: 'opus' });
+  assert.deepEqual(await cc.agentCall({ subagent_type: 'general-purpose', model: 'opus', prompt: 'Investigate' }), { child: 'opus' });
   assert.equal(cc.rows().length, 0);
 });
