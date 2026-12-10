@@ -60,24 +60,29 @@ covers OpenCode setup, v12 cleanup, and per-harness capability differences.
 - Supports an optional cross-model lens (`review_peer.py`, off by default),
   disclosing when the pinned diff goes to a second provider CLI.
 
-### Single-thread review watcher (`watch-review`)
+### Review watcher (`watch-review`)
 
 `scripts/watch_review.py` runs GitHub discovery in pure Python (one GraphQL
 search plus one batched query for followed PRs, zero model tokens while idle)
 and manages cross-process claims, 120s settle windows, 3-attempt retry bounds,
 base-merge `ready-to-merge` carry or `re-approve` (when approval freshness is
-strict), follow-up replies, author blacklisting, and head parking (`block`):
+strict), follow-up replies, author blacklisting, per-PR session bindings
+(`watch_review.py session`), `merged`/`closed` lifecycle events, and head
+parking (`block`):
 
 - **Claude Code:** Uses Claude's `Monitor` tool streaming stdout from
-  `watch_review.py monitor -C <repo> --interval 60`.
+  `watch_review.py monitor -C <repo> --interval 60`. Where Desktop session
+  tools are available, the watch thread acts as a hub routing each PR to its
+  own subsession and archiving it on merge/close; otherwise it uses a
+  single-thread inbox.
 - **Antigravity:** Uses a non-daemon background `run_command` running
   `watch_review.py wait -C <repo> --interval 60 --initial` (omitting `--initial`
-  on re-arms) in one dedicated PR-inbox thread. Idle polling spends 0 tokens;
-  when an eligible event arrives, `wait` exits `0` to wake that same thread,
-  which runs the review/follow-up handler, asks before any public submission,
-  and re-arms `wait`. Note: the background task keeps the inbox thread showing
-  as active while waiting, and an Antigravity server restart stops background
-  tasks (the skill re-arms on any restart notice).
+  on re-arms). Idle polling spends 0 tokens; when `ConversationService` is
+  available, the watch hub spawns per-PR conversations and archives them on
+  merge/close (otherwise it runs in one dedicated PR-inbox thread). Note: the
+  background task keeps the watch hub thread showing as active while waiting,
+  and an Antigravity server restart stops background tasks (the skill re-arms
+  on any restart notice).
 - **Other harnesses:** `state`, `forget`, `unblock`, `blacklist`, `config`, and
   one-shot `wait` work everywhere; zero-idle-token in-session watching requires
   Claude Code or Antigravity.

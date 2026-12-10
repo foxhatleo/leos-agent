@@ -640,6 +640,8 @@ def followed(repo, login, cwd):
 						"session": sessions[number],
 					})
 				continue
+			if number in sessions and session_closed_notified(repo, number):
+				log_only(clear_session_closed_notified, repo, number)
 			if not follows(node, number in watched):
 				continue
 
@@ -1438,7 +1440,8 @@ def drop_numbers(repo, numbers, verdicts=False):
 		state_mod.atomic_write(path, data)
 	for number in sorted(drop, key=int):
 		cleanup_worktrees(repo, int(number))
-	_clear_sessions(repo, numbers)
+	if verdicts:
+		_clear_sessions(repo, numbers)
 
 
 def _mark_prune_skip(repo, numbers):
@@ -1623,7 +1626,7 @@ def prune_closed(repo, cwd, now, skip=(), after=0):
 	"""
 	entry = load_entry(repo)
 	unprunable = set(entry.get("prune_skip") or ())
-	tracked = sorted(tracked_numbers(entry) - set(skip) - unprunable)
+	tracked = sorted((tracked_numbers(entry) | set(sessions_of(repo))) - set(skip) - unprunable)
 	numbers = ([n for n in tracked if n > after] + [n for n in tracked if n <= after])[:PRUNE_BATCH]
 	stale, not_found, last_checked = [], [], after
 	for number in numbers:
@@ -1911,6 +1914,21 @@ def mark_session_closed_notified(repo, number):
 		val = entry.get(str(number))
 		if isinstance(val, dict) and not val.get("closed_notified"):
 			val["closed_notified"] = True
+			state_mod.atomic_write(path, data)
+
+
+def clear_session_closed_notified(repo, number):
+	path = state_mod.state_file(SESSION_STATE_NAME)
+	with state_mod._locked(path):
+		data = state_mod.load(path)
+		if not isinstance(data, dict):
+			return
+		entry = data.get(repo)
+		if not isinstance(entry, dict):
+			return
+		val = entry.get(str(number))
+		if isinstance(val, dict) and "closed_notified" in val:
+			val.pop("closed_notified", None)
 			state_mod.atomic_write(path, data)
 
 

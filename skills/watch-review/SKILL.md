@@ -113,8 +113,11 @@ names:
 When available, the watch hub routes each PR and immediately returns to waiting:
 
 - **Queueing (`start` exit 5):** at most two claims may be `started` at once;
-  if `start` exits 5, keep the event line queued until a running PR `await`s,
-  `record`s, `ack`s, or `release`s.
+  if `start` exits 5, keep the event line queued. Subsessions notify the hub
+  (where session messaging exists) as soon as they `await`, `record`, `ack`, or
+  `release`; the hub retries queued exit-5 lines on every wake (subsession
+  notice, new event, or a short timer re-check while lines remain queued) before
+  starting new events.
 - **New PR (no `session=`):** `start` the claim, check `watch_review.py session get -C <repo> N`
   so no duplicate session exists, then create an interactive subsession titled
   `PR #N - <by> - <short title>`. If creation fails, fall back to the
@@ -125,22 +128,27 @@ When available, the watch hub routes each PR and immediately returns to waiting:
      Antigravity) per `<plugin-root>/skills/review-pr/SKILL.md`,
   2) run `watch_review.py await -C <repo> N --claim TOKEN` once the reviewer's
      report is accepted (or right after `start` for `re-approve`) to free the
-     `MAX_RUNNING` slot while waiting on sign-off,
+     `MAX_RUNNING` slot while waiting on sign-off, and notify the hub if
+     session messaging is available so any queued PR can start,
   3) show the rundown and clickable PR URL per `submit.md`, ask for sign-off in
-     that subsession, apply the answer, and run `watch_review.py record` (or
-     `ack` for follow-ups and `re-approve`).
+     that subsession, apply the answer, run `watch_review.py record` (or `ack`
+     for follow-ups and `re-approve`), and notify the hub if available.
   Register the new session ID:
   ```
   python3 "<plugin-root>/scripts/watch_review.py" session set -C <repo> N --id <SESSION_ID>
   ```
 - **Existing PR (`session=ID` on `re-review`, `follow-up`, `re-requested`, `re-approve`):**
-  `start` the claim. On Claude Code Desktop, send the new round/follow-up brief
-  to session `<ID>` (if messaging fails, spawn a new subsession, update
-  `session set`, and archive `<ID>`). On Antigravity (no send-message RPC), if
-  the event is a re-emission at the same head while `<ID>` is awaiting
-  sign-off, do not archive `<ID>`; on a new head or completed round, spawn a new
-  conversation with the brief, update `session set`, and archive `<ID>` via
-  `UpdateConversation`.
+  before calling `start`, check whether the line is a same-head re-emission
+  (`review-requested` or `re-review` at the same `head` the bound session `<ID>`
+  is already awaiting sign-off on). If so, skip the line without calling
+  `start`: the new claim stays `queued` so the waiting subsession's older
+  token still records cleanly, `<ID>` is not archived, and no `MAX_RUNNING`
+  slot or attempt is spent. Only call `start` when the head changed, it is a
+  new `follow-up` / `re-requested` / `re-approve`, or the prior round finished:
+  - *Claude Code Desktop:* send the new brief to `<ID>` (if messaging fails,
+    spawn a new subsession, update `session set`, and archive `<ID>`).
+  - *Antigravity:* spawn a new conversation with the brief, update `session set`,
+    and archive the superseded `<ID>` via `UpdateConversation`.
 - **On `merged` or `closed`:** archive `<ID>`, and always clear the binding even
   if archiving fails (report any archive error):
   ```

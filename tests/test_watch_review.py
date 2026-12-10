@@ -2389,10 +2389,23 @@ class TestSessions(HostCase):
         self.assertEqual(res["session_id"], "sess-ok")
         self.assertEqual(self.w.sessions_of("o/r"), {1: "sess-ok"})
 
-    def test_forget_clears_session_binding(self):
+    def test_forget_preserves_session_and_prune_clears_it(self):
         self.w.record("o/r", 7, H1)
         self.w.set_session("o/r", 7, "sess-7")
         self.w.drop_numbers("o/r", [7])
+        self.assertEqual(self.w.sessions_of("o/r"), {7: "sess-7"})
+
+        # Session-only PR (not in watcher heads/verdicts) is also pruned once closed past retention.
+        self.w.set_session("o/r", 8, "sess-8")
+        self.github.add(8, H1)
+        self.github.prs[8]["state"] = "closed"
+        self.github.prs[8]["closed_at"] = "2020-01-01T00:00:00Z"
+        with mock.patch.object(self.w, "pr_closed_at", side_effect=lambda r, n, c: 1.0 if n == 8 else None):
+            stale, _ = self.w.prune_closed("o/r", str(self.repo_dir), 1.0 + self.w.CLOSED_RETENTION + 10)
+        self.assertEqual(stale, [8])
+        self.assertEqual(self.w.sessions_of("o/r"), {7: "sess-7"})
+
+        self.w.drop_numbers("o/r", [7], verdicts=True)
         self.assertEqual(self.w.sessions_of("o/r"), {})
 
     def test_event_line_and_clean_title_handle_session(self):
@@ -2447,6 +2460,17 @@ class TestSessions(HostCase):
         self.assertEqual(rc3, 0)
         self.assertEqual(len(out3), 1)
         self.assertTrue(out3[0].startswith("review-requested o/r#4 "))
+
+        # Reopening PR 3 resets closed_notified so closing it again emits another closed event.
+        self.w._CLOSED.clear()
+        self.github.prs[3]["state"] = "open"
+        self.w.discover(str(self.repo_dir))
+        self.assertFalse(self.w.session_closed_notified("o/r", 3))
+        self.github.prs[3]["state"] = "closed"
+        rc4, out4, _, _ = self.drive_wait(initial=True, max_events=1, times=[1180.0])
+        self.assertEqual(rc4, 0)
+        self.assertEqual(len(out4), 1)
+        self.assertTrue(out4[0].startswith("closed o/r#3 "))
 
     def test_max_events_preserves_remaining_closed_events(self):
         self.github.add(1, H1)

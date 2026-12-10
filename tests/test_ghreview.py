@@ -2768,11 +2768,13 @@ class TestMapFanOut(GitHubCase):
         files = [text_file(p, "@@ -1,1 +1,2 @@\n ctx\n+one") for p in
                  ("src/CodeBlock.tsx", "src/clock.ts", "src/asyncHelpers.ts",
                   "docs/statement.md", "src/useState.ts", "src/router.tsx", "Cargo.lock")]
-        # Test in two small batches (< 4 files each) so file count does not trigger fan-out.
+        # Test in small batches (< 4 files each) so file count does not trigger fan-out.
         first = self.fan_out(files[:3], head=self.H1)
         second = self.fan_out(files[3:6], head=self.H2)
+        third = self.fan_out(files[6:], head=self.H1)
         self.assertEqual((first["risky"], first["recommended"]), ([], False))
         self.assertEqual((second["risky"], second["recommended"]), ([], False))
+        self.assertEqual((third["risky"], third["recommended"]), ([], False))
 
 
 class TestLearningsListBounds(GitHubCase):
