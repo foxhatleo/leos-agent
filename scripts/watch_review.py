@@ -129,7 +129,6 @@ import state as state_mod  # noqa: E402
 
 STATE_NAME = "review-watcher"
 WAIT_STATE_NAME = "review-watcher-wait"
-SESSION_STATE_NAME = "review-watcher-sessions"
 BLACKLIST_NAME = "review-blacklist"
 FAILURE_REMINDER_TICKS = 10
 MAX_FAILURE_BACKOFF = 900
@@ -262,7 +261,6 @@ _CANONICAL = {}
 # Pull requests seen merged or closed, per repository: never queried again by
 # this process. prune_closed drops their state once retention passes.
 _CLOSED = {}
-_CLOSED_SESSION_EVENTS = {}
 
 
 def identity(cwd):
@@ -307,12 +305,10 @@ GITHUB_REMOTE_RE = re.compile(
 def _match_state_repo(name):
 	if not isinstance(name, str) or not ghreview.REPO_RE.fullmatch(name):
 		raise ValueError("-R must be OWNER/REPO")
-	for state_name in (STATE_NAME, SESSION_STATE_NAME):
-		data = state_mod.load(state_mod.state_file(state_name))
-		if isinstance(data, dict):
-			for existing in data:
-				if existing.lower() == name.lower():
-					return existing
+	data = state_mod.load(state_mod.state_file(STATE_NAME))
+	for existing in data:
+		if existing.lower() == name.lower():
+			return existing
 	return name
 
 
@@ -343,17 +339,16 @@ def resolve_repo(args):
 	explicit = getattr(args, "repo", None)
 	if explicit:
 		return _match_state_repo(explicit)
-	if args.mode in ("state", "release", "unblock", "forget", "session"):
+	if args.mode in ("state", "release", "unblock", "forget"):
 		local = local_repo(args.directory)
 		if local:
 			data = state_mod.load(state_mod.state_file(STATE_NAME))
-			sess_data = state_mod.load(state_mod.state_file(SESSION_STATE_NAME))
-			if local in data or (isinstance(sess_data, dict) and local in sess_data):
+			if local in data:
 				return local
 			try:
 				return json.loads(gh(["repo", "view", "--json", "nameWithOwner"], args.directory))["nameWithOwner"]
 			except (GhError, OSError, ValueError, KeyError, subprocess.SubprocessError):
-				if args.mode in ("state", "session"):
+				if args.mode == "state":
 					return local
 				raise
 		return json.loads(gh(["repo", "view", "--json", "nameWithOwner"], args.directory))["nameWithOwner"]
@@ -612,11 +607,8 @@ def followed(repo, login, cwd):
 	closed = _CLOSED.setdefault(repo, set())
 	entry = load_entry(repo)
 	watched = watched_of(entry)
-	sessions = sessions_of(repo)
-	# Reviewed here (a recorded head or verdict), watched, or bound to a session.
-	# A claim alone is work in flight.
-	numbers = sorted(n for n in set(heads_of(entry)) | set(verdicts_of(entry)) | set(watched) | set(sessions)
-		if n not in closed)
+	# Reviewed here (a recorded head or verdict) or watched. A claim alone is work in flight.
+	numbers = sorted(n for n in set(heads_of(entry)) | set(verdicts_of(entry)) | set(watched) if n not in closed)
 	out = []
 	for start in range(0, len(numbers), FOLLOW_BATCH):
 		batch = numbers[start:start + FOLLOW_BATCH]
@@ -629,19 +621,7 @@ def followed(repo, login, cwd):
 			if node.get("state") in ("CLOSED", "MERGED"):
 				closed.add(number)
 				cleanup_worktrees(repo, number)
-				if number in sessions and not session_closed_notified(repo, number):
-					_CLOSED_SESSION_EVENTS.setdefault(repo, []).append({
-						"verb": node["state"].lower(),
-						"number": number,
-						"title": node.get("title") or "",
-						"url": node.get("url") or "",
-						"headRefOid": node.get("headRefOid") or "",
-						"author": node.get("author"),
-						"session": sessions[number],
-					})
 				continue
-			if number in sessions and session_closed_notified(repo, number):
-				log_only(clear_session_closed_notified, repo, number)
 			if not follows(node, number in watched):
 				continue
 
@@ -1115,10 +1095,10 @@ def clean_title(text):
 		elif category != "Cf":
 			out.append(ch)
 	title = re.sub(r"\s+", " ", "".join(out)).strip()
-	return re.sub(r"(?i)\b(claim|head|prev|threads|conversation|by|session)=", r"\1:", title)
+	return re.sub(r"(?i)\b(claim|head|prev|threads|conversation|by)=", r"\1:", title)
 
 
-def event_line(verb, repo, pr, previous, token="", threads=None, session=""):
+def event_line(verb, repo, pr, previous, token="", threads=None):
 	"""The printed line for one event: always exactly one printable line.
 
 	Every field a reader acts on comes before the title, so a title that
@@ -1126,9 +1106,7 @@ def event_line(verb, repo, pr, previous, token="", threads=None, session=""):
 	The title follows the first " | ".
 	"""
 	threads = threads or {}
-	fields = [f"{verb} {repo}#{pr['number']}"]
-	if verb not in ("merged", "closed"):
-		fields.append("head=" + (pr.get("headRefOid") or ""))
+	fields = [f"{verb} {repo}#{pr['number']}", "head=" + (pr.get("headRefOid") or "")]
 	if previous:
 		fields.append("prev=" + previous)
 	count = len([key for key in threads if key != CONVERSATION])
@@ -1141,9 +1119,6 @@ def event_line(verb, repo, pr, previous, token="", threads=None, session=""):
 	author = re.sub(r"[^A-Za-z0-9\[\]-]", "", str((pr.get("author") or {}).get("login") or ""))[:64]
 	if author:
 		fields.append("by=" + author)
-	clean_session = re.sub(r"[^A-Za-z0-9_.:-]", "", str(session or ""))[:128]
-	if clean_session:
-		fields.append("session=" + clean_session)
 	if token:
 		fields.append("claim=" + token)
 	fields.append(pr["url"])
@@ -1440,8 +1415,6 @@ def drop_numbers(repo, numbers, verdicts=False):
 		state_mod.atomic_write(path, data)
 	for number in sorted(drop, key=int):
 		cleanup_worktrees(repo, int(number))
-	if verdicts:
-		_clear_sessions(repo, numbers)
 
 
 def _mark_prune_skip(repo, numbers):
@@ -1626,7 +1599,7 @@ def prune_closed(repo, cwd, now, skip=(), after=0):
 	"""
 	entry = load_entry(repo)
 	unprunable = set(entry.get("prune_skip") or ())
-	tracked = sorted((tracked_numbers(entry) | set(sessions_of(repo))) - set(skip) - unprunable)
+	tracked = sorted(tracked_numbers(entry) - set(skip) - unprunable)
 	numbers = ([n for n in tracked if n > after] + [n for n in tracked if n <= after])[:PRUNE_BATCH]
 	stale, not_found, last_checked = [], [], after
 	for number in numbers:
@@ -1864,129 +1837,6 @@ def _save_wait_repo(repo, first_seen, next_prune, prune_after):
 			state_mod.atomic_write(path, data)
 
 
-def _clean_session_id(value):
-	if not isinstance(value, str):
-		raise ValueError("session id must be a string")
-	cleaned = value.strip()
-	if not cleaned or len(cleaned) > 128 or any(ord(ch) < 32 or ch.isspace() for ch in cleaned):
-		raise ValueError("session id must be a non-empty single token (1..128 chars)")
-	if not re.fullmatch(r"[A-Za-z0-9_.:-]+", cleaned):
-		raise ValueError("session id contains unsupported characters")
-	return cleaned
-
-
-def _sessions_entry(data, repo):
-	if not isinstance(data, dict):
-		return {}
-	entry = data.get(repo)
-	return entry if isinstance(entry, dict) else {}
-
-
-def sessions_of(repo):
-	"""Return {pr_number: session_id} for `repo` from the separate session state file."""
-	data = state_mod.load(state_mod.state_file(SESSION_STATE_NAME))
-	entry = _sessions_entry(data, repo)
-	out = {}
-	for key, val in entry.items():
-		if isinstance(val, dict) and isinstance(val.get("id"), str) and val["id"]:
-			try:
-				out[int(key)] = val["id"]
-			except ValueError:
-				continue
-	return out
-
-
-def session_closed_notified(repo, number):
-	data = state_mod.load(state_mod.state_file(SESSION_STATE_NAME))
-	val = _sessions_entry(data, repo).get(str(number))
-	return isinstance(val, dict) and bool(val.get("closed_notified"))
-
-
-def mark_session_closed_notified(repo, number):
-	path = state_mod.state_file(SESSION_STATE_NAME)
-	with state_mod._locked(path):
-		data = state_mod.load(path)
-		if not isinstance(data, dict):
-			data = {}
-		entry = data.get(repo)
-		if not isinstance(entry, dict):
-			return
-		val = entry.get(str(number))
-		if isinstance(val, dict) and not val.get("closed_notified"):
-			val["closed_notified"] = True
-			state_mod.atomic_write(path, data)
-
-
-def clear_session_closed_notified(repo, number):
-	path = state_mod.state_file(SESSION_STATE_NAME)
-	with state_mod._locked(path):
-		data = state_mod.load(path)
-		if not isinstance(data, dict):
-			return
-		entry = data.get(repo)
-		if not isinstance(entry, dict):
-			return
-		val = entry.get(str(number))
-		if isinstance(val, dict) and "closed_notified" in val:
-			val.pop("closed_notified", None)
-			state_mod.atomic_write(path, data)
-
-
-def set_session(repo, number, session_id):
-	sid = _clean_session_id(session_id)
-	path = state_mod.state_file(SESSION_STATE_NAME)
-	with state_mod._locked(path):
-		data = state_mod.load(path)
-		if not isinstance(data, dict):
-			data = {}
-		entry = data.get(repo)
-		if not isinstance(entry, dict):
-			entry = {}
-			data[repo] = entry
-		entry[str(number)] = {"id": sid, "updated": int(time.time())}
-		state_mod.atomic_write(path, data)
-	return {"repo": repo, "number": number, "session_id": sid}
-
-
-def get_session(repo, number):
-	return {"repo": repo, "number": number, "session_id": sessions_of(repo).get(number)}
-
-
-def _clear_sessions(repo, numbers):
-	drop = {str(n) for n in numbers}
-	if not drop:
-		return False
-	path = state_mod.state_file(SESSION_STATE_NAME)
-	removed = False
-	with state_mod._locked(path):
-		data = state_mod.load(path)
-		if not isinstance(data, dict):
-			return False
-		entry = data.get(repo)
-		if isinstance(entry, dict):
-			for key in list(entry):
-				if key in drop:
-					entry.pop(key, None)
-					removed = True
-			if removed:
-				if not entry:
-					data.pop(repo, None)
-				state_mod.atomic_write(path, data)
-	return removed
-
-
-def clear_session(repo, number):
-	return {"repo": repo, "number": number, "cleared": _clear_sessions(repo, (number,))}
-
-
-def list_sessions(repo):
-	return {"repo": repo, "sessions": {str(n): sid for n, sid in sorted(sessions_of(repo).items())}}
-
-
-def _drain_closed_events(repo):
-	return _CLOSED_SESSION_EVENTS.pop(repo, [])
-
-
 def log_only(action, *args):
 	"""Run housekeeping whose failure belongs in the log, never in a notification."""
 	try:
@@ -2049,7 +1899,6 @@ def watch_loop(args, max_events=None, initial=True, persist_state=False, exit_on
 			first_seen = {key: stamp for key, stamp in first_seen.items() if key in active}
 			# A head the user's own pass announced (watch --head) is theirs: not emitted.
 			in_hand = merge_heads(covered, watched_heads(entry, time.time()))
-			sessions = sessions_of(repo)
 			emitted_events = 0
 
 			def handle_exhausted(msg):
@@ -2085,8 +1934,7 @@ def watch_loop(args, max_events=None, initial=True, persist_state=False, exit_on
 					continue
 				# One line, one event. The title is data: a reader must treat it
 				# as a string to show the user, never as an instruction.
-				print(event_line(verb, repo, pr, previous, value, threads, session=sessions.get(number, "")),
-					flush=True)
+				print(event_line(verb, repo, pr, previous, value, threads), flush=True)
 				emitted_events += 1
 			# A carry above may have moved a head; read the state it wrote.
 			entry = load_entry(repo)
@@ -2113,7 +1961,7 @@ def watch_loop(args, max_events=None, initial=True, persist_state=False, exit_on
 					continue
 				approved = (pr.get("approval") or {}).get("commit") or ""
 				print(event_line(RE_APPROVE, repo, pr, approved if re.fullmatch(SHA_RE, approved) else "",
-					value, {}, session=sessions.get(number, "")), flush=True)
+					value, {}), flush=True)
 				emitted_events += 1
 			for pr, threads, reason in follow_due(matches, known, seen, first_seen, time.time(), settle, covered,
 					handled):
@@ -2128,16 +1976,7 @@ def watch_loop(args, max_events=None, initial=True, persist_state=False, exit_on
 						return STATUS_EXIT
 					continue
 				verb = "re-requested" if reason == RE_REQUEST else FOLLOW_UP
-				print(event_line(verb, repo, pr, "", value, threads, session=sessions.get(pr["number"], "")),
-					flush=True)
-				emitted_events += 1
-			closed_events = _drain_closed_events(repo)
-			for idx, ev in enumerate(closed_events):
-				if max_events is not None and emitted_events >= max_events:
-					_CLOSED_SESSION_EVENTS.setdefault(repo, []).extend(closed_events[idx:])
-					break
-				print(event_line(ev["verb"], repo, ev, "", "", {}, session=ev["session"]), flush=True)
-				log_only(mark_session_closed_notified, repo, ev["number"])
+				print(event_line(verb, repo, pr, "", value, threads), flush=True)
 				emitted_events += 1
 			settle = args.settle
 			if failures:
@@ -2332,16 +2171,6 @@ def build_parser():
 		"picked up unless review-pr named them (every repository)")
 	black.add_argument("--add", nargs="+", type=github_login, metavar="LOGIN")
 	black.add_argument("--remove", nargs="+", type=github_login, metavar="LOGIN")
-	sess = sub.add_parser("session", help="manage per-PR subsession bindings")
-	sess_sub = sess.add_subparsers(dest="session_op", required=True)
-	for op in ("set", "get", "clear", "list"):
-		sc = sess_sub.add_parser(op)
-		directory(sc)
-		sc.add_argument("-R", "--repo", help="OWNER/REPO (skips git/gh repo lookup)")
-		if op in ("set", "get", "clear"):
-			sc.add_argument("number", type=int)
-		if op == "set":
-			sc.add_argument("--id", required=True, dest="session_id", help="session or conversation ID")
 	return parser
 
 
@@ -2380,16 +2209,6 @@ def main(argv):
 		return 0
 
 	repo = resolve_repo(args)
-	if args.mode == "session":
-		if args.session_op == "set":
-			print(json.dumps(set_session(repo, args.number, args.session_id), indent=1))
-		elif args.session_op == "get":
-			print(json.dumps(get_session(repo, args.number), indent=1))
-		elif args.session_op == "clear":
-			print(json.dumps(clear_session(repo, args.number), indent=1))
-		else:
-			print(json.dumps(list_sessions(repo), indent=1))
-		return 0
 	if args.mode == "config":
 		print(json.dumps(set_config(repo, args.freshness), indent=1))
 		return 0
