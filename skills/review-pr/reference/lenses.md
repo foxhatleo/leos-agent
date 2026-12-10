@@ -79,6 +79,7 @@ Reply with this JSON object and nothing else:
 
 ```json
 {"status":"done", "covered_paths":["src/a.ts"], "gaps":[],
+ "suspicions":[{"path":"src/a.ts","line":18,"why":"unclear if caller validates empty list"}],
  "findings":[{"path":"src/a.ts","line":42,"side":"RIGHT",
  "severity":"major","confidence":95,"category":"error-handling",
  "note":"specific failure and triggering condition",
@@ -95,6 +96,6 @@ the author's call, or a concrete test gap), or nit (style).
 `confidence` (0 to 100) is how sure you are the failure is real and in scope;
 the reviewer re-checks every finding and drops those under 80. For a 60-79
 suspicion, trace callers/code in the worktree to prove (>= 80) or refute it; if
-still uncertain after reading, list it in `gaps` with `path:line` so the
+still uncertain after reading, list it in `suspicions` (not `gaps`) so the
 reviewer can surface it to the user as "Worth a human look" (never staged).
 No findings is valid. The reviewer owns every mutation.

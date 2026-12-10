@@ -307,10 +307,12 @@ GITHUB_REMOTE_RE = re.compile(
 def _match_state_repo(name):
 	if not isinstance(name, str) or not ghreview.REPO_RE.fullmatch(name):
 		raise ValueError("-R must be OWNER/REPO")
-	data = state_mod.load(state_mod.state_file(STATE_NAME))
-	for existing in data:
-		if existing.lower() == name.lower():
-			return existing
+	for state_name in (STATE_NAME, SESSION_STATE_NAME):
+		data = state_mod.load(state_mod.state_file(state_name))
+		if isinstance(data, dict):
+			for existing in data:
+				if existing.lower() == name.lower():
+					return existing
 	return name
 
 
@@ -341,16 +343,17 @@ def resolve_repo(args):
 	explicit = getattr(args, "repo", None)
 	if explicit:
 		return _match_state_repo(explicit)
-	if args.mode in ("state", "release", "unblock", "forget"):
+	if args.mode in ("state", "release", "unblock", "forget", "session"):
 		local = local_repo(args.directory)
 		if local:
 			data = state_mod.load(state_mod.state_file(STATE_NAME))
-			if local in data:
+			sess_data = state_mod.load(state_mod.state_file(SESSION_STATE_NAME))
+			if local in data or (isinstance(sess_data, dict) and local in sess_data):
 				return local
 			try:
 				return json.loads(gh(["repo", "view", "--json", "nameWithOwner"], args.directory))["nameWithOwner"]
 			except (GhError, OSError, ValueError, KeyError, subprocess.SubprocessError):
-				if args.mode == "state":
+				if args.mode in ("state", "session"):
 					return local
 				raise
 		return json.loads(gh(["repo", "view", "--json", "nameWithOwner"], args.directory))["nameWithOwner"]
@@ -626,7 +629,7 @@ def followed(repo, login, cwd):
 			if node.get("state") in ("CLOSED", "MERGED"):
 				closed.add(number)
 				cleanup_worktrees(repo, number)
-				if number in sessions:
+				if number in sessions and not session_closed_notified(repo, number):
 					_CLOSED_SESSION_EVENTS.setdefault(repo, []).append({
 						"verb": node["state"].lower(),
 						"number": number,
@@ -1435,6 +1438,7 @@ def drop_numbers(repo, numbers, verdicts=False):
 		state_mod.atomic_write(path, data)
 	for number in sorted(drop, key=int):
 		cleanup_worktrees(repo, int(number))
+	_clear_sessions(repo, numbers)
 
 
 def _mark_prune_skip(repo, numbers):
@@ -1868,10 +1872,17 @@ def _clean_session_id(value):
 	return cleaned
 
 
+def _sessions_entry(data, repo):
+	if not isinstance(data, dict):
+		return {}
+	entry = data.get(repo)
+	return entry if isinstance(entry, dict) else {}
+
+
 def sessions_of(repo):
 	"""Return {pr_number: session_id} for `repo` from the separate session state file."""
 	data = state_mod.load(state_mod.state_file(SESSION_STATE_NAME))
-	entry = data.get(repo) or {}
+	entry = _sessions_entry(data, repo)
 	out = {}
 	for key, val in entry.items():
 		if isinstance(val, dict) and isinstance(val.get("id"), str) and val["id"]:
@@ -1882,12 +1893,38 @@ def sessions_of(repo):
 	return out
 
 
+def session_closed_notified(repo, number):
+	data = state_mod.load(state_mod.state_file(SESSION_STATE_NAME))
+	val = _sessions_entry(data, repo).get(str(number))
+	return isinstance(val, dict) and bool(val.get("closed_notified"))
+
+
+def mark_session_closed_notified(repo, number):
+	path = state_mod.state_file(SESSION_STATE_NAME)
+	with state_mod._locked(path):
+		data = state_mod.load(path)
+		if not isinstance(data, dict):
+			data = {}
+		entry = data.get(repo)
+		if not isinstance(entry, dict):
+			return
+		val = entry.get(str(number))
+		if isinstance(val, dict) and not val.get("closed_notified"):
+			val["closed_notified"] = True
+			state_mod.atomic_write(path, data)
+
+
 def set_session(repo, number, session_id):
 	sid = _clean_session_id(session_id)
 	path = state_mod.state_file(SESSION_STATE_NAME)
 	with state_mod._locked(path):
 		data = state_mod.load(path)
-		entry = data.setdefault(repo, {})
+		if not isinstance(data, dict):
+			data = {}
+		entry = data.get(repo)
+		if not isinstance(entry, dict):
+			entry = {}
+			data[repo] = entry
 		entry[str(number)] = {"id": sid, "updated": int(time.time())}
 		state_mod.atomic_write(path, data)
 	return {"repo": repo, "number": number, "session_id": sid}
@@ -1897,18 +1934,31 @@ def get_session(repo, number):
 	return {"repo": repo, "number": number, "session_id": sessions_of(repo).get(number)}
 
 
-def clear_session(repo, number):
+def _clear_sessions(repo, numbers):
+	drop = {str(n) for n in numbers}
+	if not drop:
+		return False
 	path = state_mod.state_file(SESSION_STATE_NAME)
-	removed = None
+	removed = False
 	with state_mod._locked(path):
 		data = state_mod.load(path)
+		if not isinstance(data, dict):
+			return False
 		entry = data.get(repo)
-		if isinstance(entry, dict) and str(number) in entry:
-			removed = entry.pop(str(number))
-			if not entry:
-				data.pop(repo, None)
-			state_mod.atomic_write(path, data)
-	return {"repo": repo, "number": number, "cleared": removed is not None}
+		if isinstance(entry, dict):
+			for key in list(entry):
+				if key in drop:
+					entry.pop(key, None)
+					removed = True
+			if removed:
+				if not entry:
+					data.pop(repo, None)
+				state_mod.atomic_write(path, data)
+	return removed
+
+
+def clear_session(repo, number):
+	return {"repo": repo, "number": number, "cleared": _clear_sessions(repo, (number,))}
 
 
 def list_sessions(repo):
@@ -2063,11 +2113,13 @@ def watch_loop(args, max_events=None, initial=True, persist_state=False, exit_on
 				print(event_line(verb, repo, pr, "", value, threads, session=sessions.get(pr["number"], "")),
 					flush=True)
 				emitted_events += 1
-			for ev in _drain_closed_events(repo):
+			closed_events = _drain_closed_events(repo)
+			for idx, ev in enumerate(closed_events):
 				if max_events is not None and emitted_events >= max_events:
-					_CLOSED_SESSION_EVENTS.setdefault(repo, []).append(ev)
+					_CLOSED_SESSION_EVENTS.setdefault(repo, []).extend(closed_events[idx:])
 					break
 				print(event_line(ev["verb"], repo, ev, "", "", {}, session=ev["session"]), flush=True)
+				log_only(mark_session_closed_notified, repo, ev["number"])
 				emitted_events += 1
 			settle = args.settle
 			if failures:

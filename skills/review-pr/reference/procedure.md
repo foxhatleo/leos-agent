@@ -373,7 +373,7 @@ One section per PR, never merged with another PR's. Each has:
 - Findings table: `path:line | severity | exact staged comment`, then notes
   and the carried, omitted, filtered and suppressed findings.
 - **Worth a human look** (when any exist): unresolved medium-confidence (60-79)
-  items from lens `gaps`, notable `filtered` candidates, and coverage caveats
+  items from lens `suspicions`, notable `filtered` candidates, and coverage caveats
   (diff-only / no worktree, failed lens, unread ticket), clearly labeled as not
   staged on GitHub.
 - Others' points: one line each (who, what), verified or refuted and why, and

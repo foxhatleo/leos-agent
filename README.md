@@ -1,6 +1,6 @@
 # leos-agent
 
-Portable GitHub PR review, single-thread review watching, session handoffs,
+Portable GitHub PR review, per-PR review watching, session handoffs,
 and local usage diagnostics across **Antigravity, Claude Code, Codex, Cursor,
 OpenCode, Hermes, and Pi**.
 
@@ -27,7 +27,7 @@ covers OpenCode setup, v12 cleanup, and per-harness capability differences.
 | Skill | Availability | Purpose |
 |---|---|---|
 | `review-pr` | All 7 harnesses | Review a GitHub PR at a pinned full head SHA and stage pending comments/replies. |
-| `watch-review` | All 7 (zero-idle-token inbox on Claude Code & Antigravity) | Watch GitHub review requests and followed PRs in one inbox thread without idle LLM spend. |
+| `watch-review` | All 7 (zero-idle-token hub on Claude Code & Antigravity) | Watch GitHub review requests and followed PRs without idle LLM spend, routing each PR to its own subsession (or single-thread fallback) and archiving on merge/close. |
 | `review-blacklist` | All 7 harnesses | Show or edit the global list of authors whose PRs `watch-review` skips unless `/review-pr` watched them. |
 | `handoff` | All 7 harnesses | Write a concise cross-harness session handoff under `~/.leos-agent-local/handoffs/`. |
 | `handon` | All 7 harnesses | Resume from a saved handoff after verifying cwd/branch/HEAD drift. |

@@ -52,7 +52,7 @@ LIMITS = {
 	"review_blacklist_skill_body_bytes": 1_300,
 	"review_usage_skill_body_bytes": 4_000,
 	"review_usage_sources_reference_bytes": 5_100,
-	"watch_review_skill_body_bytes": 12_800,
+	"watch_review_skill_body_bytes": 13_600,
 }
 
 # Portable skills whose bodies load when the skill is invoked.

@@ -2374,6 +2374,26 @@ class TestSessions(HostCase):
             self.w.main(["session", "clear", "-C", str(self.repo_dir), "12"])
         self.assertTrue(json.loads(out.getvalue())["cleared"])
         self.assertEqual(self.w.list_sessions("o/r")["sessions"], {})
+        self.assertEqual(self.w.get_session("o/r", 999), {"repo": "o/r", "number": 999, "session_id": None})
+        self.assertEqual(self.w.clear_session("o/r", 999), {"repo": "o/r", "number": 999, "cleared": False})
+
+    def test_invalid_session_ids_and_corrupt_state_are_handled(self):
+        for bad in ("", "   ", "has space", "line\nbreak", "x" * 129, "bad$id"):
+            with self.assertRaises(ValueError):
+                self.w.set_session("o/r", 1, bad)
+
+        path = self.w.state_mod.state_file(self.w.SESSION_STATE_NAME)
+        self.w.state_mod.atomic_write(path, {"o/r": "corrupt"})
+        self.assertEqual(self.w.sessions_of("o/r"), {})
+        res = self.w.set_session("o/r", 1, "sess-ok")
+        self.assertEqual(res["session_id"], "sess-ok")
+        self.assertEqual(self.w.sessions_of("o/r"), {1: "sess-ok"})
+
+    def test_forget_clears_session_binding(self):
+        self.w.record("o/r", 7, H1)
+        self.w.set_session("o/r", 7, "sess-7")
+        self.w.drop_numbers("o/r", [7])
+        self.assertEqual(self.w.sessions_of("o/r"), {})
 
     def test_event_line_and_clean_title_handle_session(self):
         pr = {"number": 5, "headRefOid": H1, "url": "https://github.com/o/r/pull/5",
@@ -2392,10 +2412,13 @@ class TestSessions(HostCase):
     def test_wait_emits_session_on_rereview_and_merged_closed_only_when_bound(self):
         self.github.add(1, H1)
         self.github.add(2, H1)
-        # PR 1 is bound to a session; PR 2 is watched without a session.
+        self.github.add(3, H1)
+        # PR 1 and PR 3 are bound to sessions; PR 2 is watched without a session.
         self.w.set_session("o/r", 1, "sess-pr-1")
+        self.w.set_session("o/r", 3, "sess-pr-3")
         self.w.record("o/r", 1, H1)
         self.w.record("o/r", 2, H1)
+        self.w.record("o/r", 3, H1)
 
         # New head on PR 1 emits session=sess-pr-1.
         self.github.prs[1]["head"] = H2
@@ -2404,14 +2427,40 @@ class TestSessions(HostCase):
         self.assertEqual(len(out1), 1)
         self.assertIn("session=sess-pr-1", out1[0].split(" | ", 1)[0])
 
-        # Mark both PR 1 (bound) and PR 2 (unbound) merged; only PR 1 emits `merged`.
+        # Mark PR 1 (bound, merged), PR 2 (unbound, merged), and PR 3 (bound, closed).
+        # With max_events=2, only PR 1 and PR 3 emit (proving unbound PR 2 is skipped).
         self.github.prs[1]["state"] = "merged"
         self.github.prs[2]["state"] = "merged"
-        rc2, out2, _, _ = self.drive_wait(initial=True, max_events=1, times=[1060.0])
+        self.github.prs[3]["state"] = "closed"
+        rc2, out2, _, _ = self.drive_wait(initial=True, max_events=2, times=[1060.0])
         self.assertEqual(rc2, 0)
-        self.assertEqual(len(out2), 1)
+        self.assertEqual(len(out2), 2)
         self.assertTrue(out2[0].startswith("merged o/r#1 "))
         self.assertIn("session=sess-pr-1", out2[0].split(" | ", 1)[0])
+        self.assertTrue(out2[1].startswith("closed o/r#3 "))
+        self.assertIn("session=sess-pr-3", out2[1].split(" | ", 1)[0])
+
+        # A subsequent wait (even before `session clear`) does NOT re-emit PR 1 or PR 3.
+        self.w._CLOSED.clear()
+        self.github.add(4, H1)
+        rc3, out3, _, _ = self.drive_wait(initial=True, max_events=1, times=[1120.0])
+        self.assertEqual(rc3, 0)
+        self.assertEqual(len(out3), 1)
+        self.assertTrue(out3[0].startswith("review-requested o/r#4 "))
+
+    def test_max_events_preserves_remaining_closed_events(self):
+        self.github.add(1, H1)
+        self.github.add(2, H1)
+        self.w.set_session("o/r", 1, "sess-1")
+        self.w.set_session("o/r", 2, "sess-2")
+        self.github.prs[1]["state"] = "merged"
+        self.github.prs[2]["state"] = "closed"
+        rc, out, _, _ = self.drive_wait(initial=True, max_events=1, times=[1000.0])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(out), 1)
+        remaining = self.w._drain_closed_events("o/r")
+        self.assertEqual(len(remaining), 1)
+        self.assertEqual(remaining[0]["number"], 2)
 
     def drive_wait(self, initial=True, max_events=1, settle=120, interval=60, times=None):
         return TestWaitMode.drive_wait(self, initial=initial, max_events=max_events,

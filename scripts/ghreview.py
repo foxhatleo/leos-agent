@@ -1326,6 +1326,7 @@ THREADS_QUERY = """
 query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
+      author { login ... on User { name } }
       reviewThreads(first: 50, after: $cursor) {
         pageInfo { hasNextPage endCursor }
         nodes {
@@ -1368,15 +1369,17 @@ mutation($thread: ID!, $review: ID!, $body: String!) {
 }"""
 
 
-def fetch_threads(repo, pr):
+def fetch_threads(repo, pr, meta=None):
     owner, name = repo.split("/", 1)
     nodes, cursor, seen_pages = [], None, set()
     while True:
         variables = {"owner": owner, "name": name, "number": int(pr)}
         if cursor:
             variables["cursor"] = cursor
-        conn = field(graphql(THREADS_QUERY, variables, retry=True), "data", "repository", "pullRequest",
-                     "reviewThreads")
+        pr_node = field(graphql(THREADS_QUERY, variables, retry=True), "data", "repository", "pullRequest")
+        if meta is not None and "author" not in meta and isinstance(pr_node.get("author"), dict):
+            meta["author"] = pr_node["author"]
+        conn = field(pr_node, "reviewThreads")
         for thread in conn["nodes"]:
             comments = thread["comments"]
             seen = set()
@@ -1720,8 +1723,8 @@ RISKY_AREAS = (
     ("migration", re.compile(r"migrat|schema", re.IGNORECASE)),
     ("infra", re.compile(r"terraform|helm|k8s|\.github/workflows|Dockerfile|deploy", re.IGNORECASE)),
     ("secrets", re.compile(r"crypto|secret|permission|acl|rbac", re.IGNORECASE)),
-    ("concurrency", re.compile(r"lock|mutex|queue|worker|sync|cache|state|transaction", re.IGNORECASE)),
-    ("api", re.compile(r"route|handler|endpoint|middleware|webhook|graphql|rpc", re.IGNORECASE)),
+    ("concurrency", re.compile(r"(?:^|[/_-])(?:lock|mutex|queue|worker|sync|cache|state|transaction)s?(?:[/_.-]|$)", re.IGNORECASE)),
+    ("api", re.compile(r"(?:^|[/_-])(?:route|routes|handler|handlers|endpoint|endpoints|middleware|webhook|webhooks|graphql|rpc)(?:[/_.-]|$)", re.IGNORECASE)),
 )
 FAN_OUT_LINES = 80
 FAN_OUT_FILES = 4
@@ -2786,7 +2789,8 @@ def observe(repo, pr):
     reviews = all_reviews(repo, pr)
     draft = next((r for r in reviews if r.get("state") == "PENDING"
                   and login_of(r, "user").lower() == login.lower()), None)
-    every = fetch_threads(repo, pr)
+    meta = {}
+    every = fetch_threads(repo, pr, meta=meta)
     if draft is not None:
         staged = review_comments(repo, pr, draft["id"])
         # Which threads the draft's staged replies answer: a reply staged on a
@@ -2799,11 +2803,13 @@ def observe(repo, pr):
                                           for c in staged if c.get("in_reply_to_id")})}
     threads = [t for t in every if t["comments"]["nodes"] and not draft_comment(t["comments"]["nodes"][0])]
     user = pull.get("user") if isinstance(pull.get("user"), dict) else {}
+    gql_author = meta.get("author") if isinstance(meta.get("author"), dict) else {}
     return {"login": login, "state": (pull.get("state") or "").lower(), "merged": bool(pull.get("merged")),
             "head": (pull.get("head") or {}).get("sha"),
             "title": visible(pull.get("title") or ""),
             "url": pull.get("html_url") or "",
-            "author": {"login": user.get("login") or "", "name": visible(user.get("name") or "")},
+            "author": {"login": (gql_author.get("login") or user.get("login") or ""),
+                       "name": visible(gql_author.get("name") or user.get("name") or "")},
             "changed_files": pull.get("changed_files"),
             "additions": pull.get("additions"),
             "deletions": pull.get("deletions"),

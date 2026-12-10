@@ -20,7 +20,7 @@ round to show. That overrides the author blacklist below.
 Inside a watch (`watch-review` runs in this session), dispatch a fresh-context
 reviewer (`leo-reviewer` on Claude Code, `self` on Antigravity); never review
 in the main thread. Outside a watch, a brief read-only preflight may size the
-PR: only a trivial change (<= 30 changed lines across 1-2 files, or docs-only)
+PR: only a trivial change (<= 30 changed lines across 1-2 files, or docs-only <= 100 lines)
 may be reviewed locally via `reference/procedure.md`; otherwise delegate with
 fresh context (Codex: `fork_turns="none"`, passing a capable model when the host
 dispatch tool offers `model`, especially for a consequential PR: auth, security,

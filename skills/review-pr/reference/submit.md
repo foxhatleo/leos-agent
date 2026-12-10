@@ -25,7 +25,6 @@ Round #2: New commit
 |---|---|---|
 | `api/page.ts:48` | major | The last page is dropped when total % size == 0. |
 
-**Worth a human look (not staged):** None.
 **Others:** Copilot's null deref at `api/page.ts:12` can't happen (guarded at :9).
 **CI:** e2e failed, flaky and unrelated.
 **Plan:** submit COMMENT "One edge case left on the last page."; resolve your thread on :30 (fixed).
@@ -41,10 +40,10 @@ Round #2: New commit
 - **Rundown**: 2-4 bullets on Round 1 (what it changes, why, key areas touched,
   what was verified); on Round 2+ a 1-line PR reminder plus what changed since
   the last round; on `re-approve` a 1-line PR reminder.
-- Findings, **Worth a human look (not staged)** (medium-confidence 60-79 items,
-  notable `filtered` items, and coverage caveats like no worktree, failed lens,
-  or unread ticket), what others said (bots, tools, people; verified or not), CI
-  notes, `Exercise:` if any, and the plan.
+- Findings, **Worth a human look (not staged)** (include only when any exist:
+  medium-confidence 60-79 items, notable `filtered` items, and coverage caveats
+  like no worktree, failed lens, or unread ticket), what others said (bots,
+  tools, people; verified or not), CI notes, `Exercise:` if any, and the plan.
 
 ## Ask
 

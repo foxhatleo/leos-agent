@@ -98,43 +98,54 @@ parked with `block` stays silent until unblocked or pushed.
 
 ## Per-PR subsessions (Claude Code Desktop and Antigravity)
 
-Where the harness supports creating and archiving interactive sessions, the
-watch hub routes each PR to its own subsession and immediately returns to
-waiting:
+Use per-PR subsessions only when session create/archive APIs are actually
+available; otherwise use the single-thread fallback below without guessing tool
+names:
 
-- **New PR (no `session=`):** `start` the claim, then create an interactive
-  subsession titled `PR #N - <by> - <short title>`:
-  - *Claude Code Desktop:* use the native session-create tool.
-  - *Antigravity:* call `ConversationService/CreateConversation` (see the
-    `conversations` skill) with `$ANTIGRAVITY_PROJECT_ID`,
-    `tags: ["review-pr", "pr:<owner>/<repo>#<N>"]`, and `model: "pro"`.
-  Include in the subsession prompt: `OWNER/REPO`, PR `#N`, `URL`, `by=`,
-  `head=`, `prev=`, `claim=`, `round`, `round_kind`, awaiting `threads`,
-  `conversation`, repo directory, `<plugin-root>`, and instructions to dispatch
-  a fresh-context reviewer (`leo-reviewer` on Claude, `self` on Antigravity) per
-  `<plugin-root>/skills/review-pr/SKILL.md`, show the full rundown and clickable
-  PR URL per `submit.md`, ask the user for sign-off in that subsession, apply
-  the answer, and run `watch_review.py record` (or `ack` for follow-ups and
-  `re-approve`). Then register the new session ID:
+- **Antigravity:** verify `$ANTIGRAVITY_LS_ADDRESS` and `$ANTIGRAVITY_CSRF_TOKEN`
+  are set in the shell, and use `ConversationService` (`CreateConversation` with
+  `projectId: "$ANTIGRAVITY_PROJECT_ID"`, `title`, `tags`, `model: "pro"`,
+  `prompt`; `UpdateConversation` with `conversationId` and
+  `annotations: {"archived": true}`; see the `conversations` skill).
+- **Claude Code Desktop:** verify session management tools (e.g. session create,
+  send, and archive tools) appear in your active tool list.
+
+When available, the watch hub routes each PR and immediately returns to waiting:
+
+- **Queueing (`start` exit 5):** at most two claims may be `started` at once;
+  if `start` exits 5, keep the event line queued until a running PR `await`s,
+  `record`s, `ack`s, or `release`s.
+- **New PR (no `session=`):** `start` the claim, check `watch_review.py session get -C <repo> N`
+  so no duplicate session exists, then create an interactive subsession titled
+  `PR #N - <by> - <short title>`. If creation fails, fall back to the
+  single-thread inbox for this PR. Include in the prompt: `OWNER/REPO`, PR `#N`,
+  `URL`, `by=`, `head=`, `prev=`, `claim=`, `round`, `round_kind`, awaiting
+  `threads`, `conversation`, repo directory, `<plugin-root>`, and instructions to:
+  1) dispatch a fresh-context reviewer (`leo-reviewer` on Claude, `self` on
+     Antigravity) per `<plugin-root>/skills/review-pr/SKILL.md`,
+  2) run `watch_review.py await -C <repo> N --claim TOKEN` once the reviewer's
+     report is accepted (or right after `start` for `re-approve`) to free the
+     `MAX_RUNNING` slot while waiting on sign-off,
+  3) show the rundown and clickable PR URL per `submit.md`, ask for sign-off in
+     that subsession, apply the answer, and run `watch_review.py record` (or
+     `ack` for follow-ups and `re-approve`).
+  Register the new session ID:
   ```
   python3 "<plugin-root>/scripts/watch_review.py" session set -C <repo> N --id <SESSION_ID>
   ```
 - **Existing PR (`session=ID` on `re-review`, `follow-up`, `re-requested`, `re-approve`):**
   `start` the claim. On Claude Code Desktop, send the new round/follow-up brief
   to session `<ID>` (if messaging fails, spawn a new subsession, update
-  `session set`, and archive `<ID>`). On Antigravity (no send-message RPC),
-  spawn a new conversation with the brief, update `session set`, and archive
-  the superseded `<ID>` via `ConversationService/UpdateConversation`
-  (`annotations: {"archived": true}`).
-- **On `merged` or `closed`:** archive session `<ID>` (Claude Code Desktop:
-  native session-archive tool; Antigravity: `ConversationService/UpdateConversation`
-  with `annotations: {"archived": true}`), then clear the binding:
+  `session set`, and archive `<ID>`). On Antigravity (no send-message RPC), if
+  the event is a re-emission at the same head while `<ID>` is awaiting
+  sign-off, do not archive `<ID>`; on a new head or completed round, spawn a new
+  conversation with the brief, update `session set`, and archive `<ID>` via
+  `UpdateConversation`.
+- **On `merged` or `closed`:** archive `<ID>`, and always clear the binding even
+  if archiving fails (report any archive error):
   ```
   python3 "<plugin-root>/scripts/watch_review.py" session clear -C <repo> N
   ```
-
-Harnesses without session create/archive APIs keep the single-thread inbox
-queue below.
 
 ## Front end and back end (single-thread fallback)
 

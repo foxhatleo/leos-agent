@@ -768,7 +768,13 @@ class FakeGitHub:
                 return self.author + "\n"
             if jq is None:
                 return json.dumps({"state": self.state, "merged": self.merged, "head": {"sha": self.head()},
-                                   "base": {"sha": self.base}})
+                                   "base": {"sha": self.base},
+                                   "title": getattr(self, "title", ""),
+                                   "html_url": getattr(self, "html_url", ""),
+                                   "user": {"login": self.author},
+                                   "changed_files": self.changed_files if self.changed_files is not None else len(self.files),
+                                   "additions": getattr(self, "additions", 0),
+                                   "deletions": getattr(self, "deletions", 0)})
             assert jq in (".head.sha", ".base.sha"), jq
             return (self.head() if jq == ".head.sha" else self.base) + "\n"
         match = re.fullmatch(r"/commits/([0-9a-f]{40})/check-runs", sub)
@@ -880,8 +886,10 @@ class FakeGitHub:
                       "pullRequestReview": {"id": "PRR_r", "state": r.get("review_state", "COMMENTED")}}
                       for r in t.get("replies", [])]}}
                  for t in self.threads]
-        return json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": {
-            "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}}})
+        return json.dumps({"data": {"repository": {"pullRequest": {
+            "author": {"login": self.author, "name": getattr(self, "author_name", "")},
+            "reviewThreads": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}}})
 
     STATES = {"APPROVE": "APPROVED", "COMMENT": "COMMENTED", "REQUEST_CHANGES": "CHANGES_REQUESTED"}
 
@@ -2540,13 +2548,20 @@ class TestSnapshotRecheck(GitHubCase):
         return json.loads(out)
 
     def test_the_snapshot_records_what_a_plan_rests_on(self):
-        self.setup_pr()
+        fake = self.setup_pr()
+        fake.title = "Fix pagination"
+        fake.html_url = "https://github.com/Owner/Repo/pull/1"
+        fake.author = "alice"
+        fake.author_name = "Alice Chen"
+        fake.additions = 12
+        fake.deletions = 4
         snap, _ = self.snapshot()
         self.assertEqual((snap["state"], snap["head"], snap["draft"], snap["latest_conversation"]),
                          ("open", self.H1, None, 40))
-        self.assertIn("title", snap)
-        self.assertIn("url", snap)
-        self.assertIn("author", snap)
+        self.assertEqual(snap["title"], "Fix pagination")
+        self.assertEqual(snap["url"], "https://github.com/Owner/Repo/pull/1")
+        self.assertEqual(snap["author"], {"login": "alice", "name": "Alice Chen"})
+        self.assertEqual((snap["changed_files"], snap["additions"], snap["deletions"]), (1, 12, 4))
         self.assertEqual(snap["my_reviews"], [{"id": 7, "state": "COMMENTED", "commit": self.H1}])
         self.assertEqual(snap["threads"], {"PRRT_mine": 556, "PRRT_joined": 601})
 
@@ -2748,6 +2763,16 @@ class TestMapFanOut(GitHubCase):
         self.assertEqual(result["risky"],
                          ["auth", "money", "migration", "infra", "secrets", "concurrency", "api"])
         self.assertTrue(result["recommended"])
+
+    def test_segment_anchored_risky_patterns_avoid_substring_false_positives(self):
+        files = [text_file(p, "@@ -1,1 +1,2 @@\n ctx\n+one") for p in
+                 ("src/CodeBlock.tsx", "src/clock.ts", "src/asyncHelpers.ts",
+                  "docs/statement.md", "src/useState.ts", "src/router.tsx", "Cargo.lock")]
+        # Test in two small batches (< 4 files each) so file count does not trigger fan-out.
+        first = self.fan_out(files[:3], head=self.H1)
+        second = self.fan_out(files[3:6], head=self.H2)
+        self.assertEqual((first["risky"], first["recommended"]), ([], False))
+        self.assertEqual((second["risky"], second["recommended"]), ([], False))
 
 
 class TestLearningsListBounds(GitHubCase):
