@@ -1,7 +1,7 @@
 {
   "name": "leos-agent",
   "displayName": "Leo's Agent",
-  "version": "13.2026121000.0",
+  "version": "13.2026121001.0",
   "description": "Portable PR review, single-thread review watching, session handoffs, and local usage diagnostics across coding harnesses.",
   "author": {
     "name": "Leo Liang"

@@ -10,7 +10,7 @@
       "name": "leos-agent",
       "source": "./",
       "description": "Portable PR review, single-thread review watching, session handoffs, and local usage diagnostics across coding harnesses.",
-      "version": "13.2026121000.0",
+      "version": "13.2026121001.0",
       "author": {
         "name": "Leo Liang"
       },
