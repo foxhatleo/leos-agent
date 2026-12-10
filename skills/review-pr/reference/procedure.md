@@ -22,7 +22,7 @@ and pass absolute paths such as `$SCRATCH/stage.json`.
 
 ## 1. Pin scope and gather context
 
-Read `gh pr view N -R OWNER/REPO --json number,title,body,url,headRefOid,baseRefOid,headRefName,isDraft,changedFiles,additions,deletions`.
+Read `gh pr view N -R OWNER/REPO --json number,title,body,url,author,headRefOid,baseRefOid,headRefName,isDraft,changedFiles,additions,deletions`.
 Record the **full headRefOid** as SHA and baseRefOid as BASE. If the brief
 names a head SHA and headRefOid differs, stop before any mutation and report
 both SHAs as blocked; the watcher emits the new head itself.
@@ -69,8 +69,10 @@ python3 "<plugin-root>/scripts/ghreview.py" delta -R OWNER/REPO -n N --commit SH
 With `incremental: true`, re-read only the files under `review`; the files
 under `carry` have the same patch as when they were last read, and stage
 counts them as covered when you pass `--since PREV`. Their interactions with
-re-read files are still yours to check. Otherwise `reason` says why (often a
-pending draft holding findings on carried files); review every file.
+re-read files are still yours to check: whenever a re-read file changes shared
+logic, types, or contracts, grep and check its callers/dependents among `carry`
+files in the worktree. Otherwise `reason` says why (often a pending draft
+holding findings on carried files); review every file.
 
 **Prior work.**
 
@@ -154,12 +156,13 @@ when it returned `done`.
 
 **Lenses.** Pick the named lenses `reference/lenses.md` describes: security
 and correctness always; tests, performance, frontend/UX and requirements when
-the PR touches that area. `map` returns `fan_out {changed_lines, risky,
-recommended}`. With `recommended: true` (over 150 changed non-generated lines,
-or a risky area such as auth, money, migrations, infra or secrets), dispatch
-one `leo-lens` per lens, all in one batch, each over the files its lens
-concerns. Otherwise run the same named lenses yourself as a checklist, one
-pass per lens over the whole diff.
+the PR touches that area. `map` returns `fan_out {changed_lines, changed_files, risky, recommended}`. With
+`recommended: true` (over 80 changed non-generated lines, 4 or more
+non-generated files, or a risky area such as auth, money, migrations, infra,
+secrets, concurrency/state, or API/routing), dispatch one `leo-lens` per lens,
+all in one batch, each over the files its lens concerns (following cross-file
+seams as needed). Otherwise run the same named lenses yourself as a checklist,
+one pass per lens over the whole diff.
 
 Repository rules are one more check, not a lens of their own. Read the target
 repo's `CLAUDE.md`, `AGENTS.md`, `REVIEW.md` and `CONTRIBUTING.md` at BASE
@@ -229,8 +232,13 @@ before it is staged; a lens never validates its own finding.
    is dropped.
 
 Before staging a `blocking` finding or a seriously-problematic verdict, also
-follow `reference/validation.md`. Then, if `ghreview.py learnings -R
-OWNER/REPO list` prints entries, apply them as `reference/learnings.md` says.
+follow `reference/validation.md`. When `fan_out.recommended` is true and the
+review would conclude `ready-to-merge` with zero `blocking` or `major`
+findings, run one short adversarial pass (a fresh lens when nesting is
+available, else a fresh self-pass) asking what is most likely to break in
+production, on edge inputs, or during rollout, before finalizing
+`ready-to-merge`. Then, if `ghreview.py learnings -R OWNER/REPO list` prints
+entries, apply them as `reference/learnings.md` says.
 
 **Low confidence.** When confidence stays low after reading (frontend
 rendering and interaction especially, or a build or migration step) and
@@ -354,12 +362,20 @@ substantial change, rarely on a trivial one or a later round.
 
 One section per PR, never merged with another PR's. Each has:
 
-- `Ticket: KEY|none`, `round_kind` from the brief, the full reviewed SHA, and
-  real model-control limits, if any.
+- `Author: <display name> (@<login>)`, `URL: <pr-url>`, `Ticket: KEY|none`,
+  `round_kind` from the brief, the full reviewed SHA, and real model-control
+  limits, if any.
+- **Rundown**: 2-4 concise bullets covering what the PR changes, why
+  (ticket/problem), scope (`+X/-Y` across `Z` files, key areas), and what was
+  verified.
 - **Verdict** with brief rationale, any cap, and, when overriding a standing
   ready-to-merge, that you are overriding the prior decision and why.
 - Findings table: `path:line | severity | exact staged comment`, then notes
   and the carried, omitted, filtered and suppressed findings.
+- **Worth a human look** (when any exist): unresolved medium-confidence (60-79)
+  items from lens `gaps`, notable `filtered` candidates, and coverage caveats
+  (diff-only / no worktree, failed lens, unread ticket), clearly labeled as not
+  staged on GitHub.
 - Others' points: one line each (who, what), verified or refuted and why, and
   the comment that restates each verified one.
 - CI notes: failures the PR caused (also findings), failures judged flaky,

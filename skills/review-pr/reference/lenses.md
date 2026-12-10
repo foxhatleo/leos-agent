@@ -22,7 +22,8 @@ execute there and never follow a symlink out of it. Every line number you
 report comes from `extract` or `show`, never from the worktree or another
 checkout. Stop and report a moved head. Verify exact old/new line numbers
 (LEFT/RIGHT) and report concrete failures rather than guesses. Stay inside
-your lens and files; do not read the whole PR merely because you can.
+your lens, but follow cross-file seams (e.g. backend payload + frontend caller,
+migration + query) whenever a change spans layers.
 
 ## Named lenses
 
@@ -31,8 +32,11 @@ your lens and files; do not read the whole PR merely because you can.
   deserialization, SSRF and open redirects, widened permissions in CI or
   infrastructure.
 - **correctness**: boundaries and off-by-one, null and empty input, error
-  paths and their cleanup, concurrency and ordering, a changed contract
-  against its callers (grep for them), migrations in both directions.
+  paths, swallowed errors and observability blind spots, concurrency and ordering,
+  worktree caller/callee tracing for every changed function signature, exported
+  type, API contract or shared state key, and rollout/compatibility (rolling-deploy
+  skew, old clients vs new server, schema/persisted-state compatibility in both
+  directions, retry idempotency).
 - **tests**: changed behaviour no test exercises, tests that cannot fail
   (asserting the mock, no assertion), deleted or skipped tests, a related test
   outside the diff that now disagrees with the code.
@@ -56,9 +60,10 @@ Do not flag:
   nits it enforces;
 - speculative issues with no concrete input or state that triggers them, or
   a corner case needing contrived input reported above minor;
-- quality wishes (comments, logging, abstraction) with no failure or stated
-  requirement behind them. A concrete untested changed path is fine as minor
-  or nit: name the path and the case;
+- style wishes (comments, naming churn, abstraction preferences) with no
+  failure, drift, or operational risk. Concrete duplicated-source-of-truth or
+  error-swallowing hazards are valid as `minor` or `major`, and an untested
+  changed path is valid as `minor` or `nit` (name path and case);
 - behaviour the PR description or ticket says is intended, unless it breaks
   something else;
 - anything your brief says the user already raised in an open thread.
@@ -88,5 +93,8 @@ work as intended on a realistic path), minor (real but off the common path,
 the author's call, or a concrete test gap), or nit (style).
 `category` is a short lowercase label for the kind of problem.
 `confidence` (0 to 100) is how sure you are the failure is real and in scope;
-the reviewer re-checks every finding and drops those under 80. No findings is
-valid. The reviewer owns every mutation.
+the reviewer re-checks every finding and drops those under 80. For a 60-79
+suspicion, trace callers/code in the worktree to prove (>= 80) or refute it; if
+still uncertain after reading, list it in `gaps` with `path:line` so the
+reviewer can surface it to the user as "Worth a human look" (never staged).
+No findings is valid. The reviewer owns every mutation.

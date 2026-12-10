@@ -1720,12 +1720,15 @@ RISKY_AREAS = (
     ("migration", re.compile(r"migrat|schema", re.IGNORECASE)),
     ("infra", re.compile(r"terraform|helm|k8s|\.github/workflows|Dockerfile|deploy", re.IGNORECASE)),
     ("secrets", re.compile(r"crypto|secret|permission|acl|rbac", re.IGNORECASE)),
+    ("concurrency", re.compile(r"lock|mutex|queue|worker|sync|cache|state|transaction", re.IGNORECASE)),
+    ("api", re.compile(r"route|handler|endpoint|middleware|webhook|graphql|rpc", re.IGNORECASE)),
 )
-FAN_OUT_LINES = 150
+FAN_OUT_LINES = 80
+FAN_OUT_FILES = 4
 
 
 def fan_out(report):
-    """Whether the lenses should run as separate agents: a large change or a risky area.
+    """Whether the lenses should run as separate agents: a non-trivial change or a risky area.
 
     Counted over non-generated files only; a regenerated lockfile is neither
     large nor risky to read.
@@ -1733,7 +1736,8 @@ def fan_out(report):
     own = [f for f in report if not f["generated"]]
     changed = sum((f.get("additions") or 0) + (f.get("deletions") or 0) for f in own)
     risky = [label for label, pattern in RISKY_AREAS if any(pattern.search(f["path"]) for f in own)]
-    return {"changed_lines": changed, "risky": risky, "recommended": changed > FAN_OUT_LINES or bool(risky)}
+    return {"changed_lines": changed, "changed_files": len(own), "risky": risky,
+            "recommended": changed > FAN_OUT_LINES or len(own) >= FAN_OUT_FILES or bool(risky)}
 
 
 def cmd_map(a):
@@ -2794,8 +2798,16 @@ def observe(repo, pr):
                  "reply_threads": sorted({owner.get(c.get("in_reply_to_id"), "unplaced")
                                           for c in staged if c.get("in_reply_to_id")})}
     threads = [t for t in every if t["comments"]["nodes"] and not draft_comment(t["comments"]["nodes"][0])]
+    user = pull.get("user") if isinstance(pull.get("user"), dict) else {}
     return {"login": login, "state": (pull.get("state") or "").lower(), "merged": bool(pull.get("merged")),
-            "head": (pull.get("head") or {}).get("sha"), "draft": draft,
+            "head": (pull.get("head") or {}).get("sha"),
+            "title": visible(pull.get("title") or ""),
+            "url": pull.get("html_url") or "",
+            "author": {"login": user.get("login") or "", "name": visible(user.get("name") or "")},
+            "changed_files": pull.get("changed_files"),
+            "additions": pull.get("additions"),
+            "deletions": pull.get("deletions"),
+            "draft": draft,
             "my_reviews": [{"id": r.get("id"), "state": r.get("state"), "commit": r.get("commit_id")}
                            for r in submitted_by(reviews, login)],
             "conversation": conversation_items(repo, pr), "threads": threads}
@@ -2811,7 +2823,11 @@ def cmd_snapshot(a):
     seen = observe(a.repo, a.pr)
     snap = {"repo": a.repo, "pr": a.pr, "commit": a.commit,
             "taken_at": datetime.datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "state": seen["state"], "merged": seen["merged"], "head": seen["head"], "draft": seen["draft"],
+            "state": seen["state"], "merged": seen["merged"], "head": seen["head"],
+            "title": seen["title"], "url": seen["url"], "author": seen["author"],
+            "changed_files": seen["changed_files"], "additions": seen["additions"],
+            "deletions": seen["deletions"],
+            "draft": seen["draft"],
             "my_reviews": seen["my_reviews"], "latest_conversation": latest_id(seen["conversation"]),
             "threads": thread_latest(seen["threads"])}
     if a.out:

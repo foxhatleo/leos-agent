@@ -2544,8 +2544,20 @@ class TestSnapshotRecheck(GitHubCase):
         snap, _ = self.snapshot()
         self.assertEqual((snap["state"], snap["head"], snap["draft"], snap["latest_conversation"]),
                          ("open", self.H1, None, 40))
+        self.assertIn("title", snap)
+        self.assertIn("url", snap)
+        self.assertIn("author", snap)
         self.assertEqual(snap["my_reviews"], [{"id": 7, "state": "COMMENTED", "commit": self.H1}])
         self.assertEqual(snap["threads"], {"PRRT_mine": 556, "PRRT_joined": 601})
+
+    def test_recheck_accepts_legacy_snapshot_without_metadata(self):
+        self.setup_pr()
+        snap, path = self.snapshot()
+        for key in ("title", "url", "author", "changed_files", "additions", "deletions"):
+            snap.pop(key, None)
+        path.write_text(json.dumps(snap))
+        result = self.recheck(path)
+        self.assertTrue(result["valid"]["submit"])
 
     def test_nothing_changed_leaves_everything_valid(self):
         self.setup_pr()
@@ -2713,20 +2725,28 @@ class TestMapFanOut(GitHubCase):
 
     def test_a_small_change_in_an_ordinary_file_needs_no_separate_lenses(self):
         self.assertEqual(self.fan_out([text_file("src/util.py", "@@ -1,1 +1,2 @@\n ctx\n+one")]),
-                         {"changed_lines": 1, "risky": [], "recommended": False})
+                         {"changed_lines": 1, "changed_files": 1, "risky": [], "recommended": False})
 
     def test_size_counts_only_non_generated_files(self):
-        big = "@@ -1,1 +1,161 @@\n ctx\n" + "".join("+l%d\n" % i for i in range(160))
+        big = "@@ -1,1 +1,91 @@\n ctx\n" + "".join("+l%d\n" % i for i in range(90))
         self.assertTrue(self.fan_out([text_file("src/util.py", big)])["recommended"])
         lock = text_file("package-lock.json", big)
-        self.assertEqual(self.fan_out([lock], head=self.H2), {"changed_lines": 0, "risky": [], "recommended": False})
+        self.assertEqual(self.fan_out([lock], head=self.H2),
+                         {"changed_lines": 0, "changed_files": 0, "risky": [], "recommended": False})
+
+    def test_four_ordinary_files_recommend_fan_out_regardless_of_line_count(self):
+        files = [text_file(f"src/mod_{i}.py", "@@ -1,1 +1,2 @@\n ctx\n+one") for i in range(4)]
+        result = self.fan_out(files)
+        self.assertEqual(result["changed_files"], 4)
+        self.assertTrue(result["recommended"])
 
     def test_a_risky_area_recommends_fan_out_whatever_the_size(self):
         files = [text_file(p, "@@ -1,1 +1,2 @@\n ctx\n+one") for p in
                  ("src/auth/session.py", "billing/invoice.ts", "db/migrations/001.sql",
-                  ".github/workflows/ci.yml", "lib/crypto.go")]
+                  ".github/workflows/ci.yml", "lib/crypto.go", "src/worker_queue.py", "src/api/webhook.ts")]
         result = self.fan_out(files)
-        self.assertEqual(result["risky"], ["auth", "money", "migration", "infra", "secrets"])
+        self.assertEqual(result["risky"],
+                         ["auth", "money", "migration", "infra", "secrets", "concurrency", "api"])
         self.assertTrue(result["recommended"])
 
 

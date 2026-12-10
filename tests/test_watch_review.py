@@ -2343,3 +2343,76 @@ class TestWaitMode(HostCase):
         rc, out, _, _ = self.drive_wait(initial=True, times=[5000.0])
         self.assertEqual(rc, self.w.STATUS_EXIT)
         self.assertTrue(any("exhausted 3 attempts" in l for l in out), out)
+
+
+class TestSessions(HostCase):
+    def test_session_cli_crud_and_state_isolation(self):
+        before = self.w.summary("o/r")
+        self.assertEqual(self.w.list_sessions("o/r"), {"repo": "o/r", "sessions": {}})
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = self.w.main(["session", "set", "-C", str(self.repo_dir), "12", "--id", "conv_abc-123"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out.getvalue()), {"repo": "o/r", "number": 12, "session_id": "conv_abc-123"})
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.w.main(["session", "get", "-C", str(self.repo_dir), "12"])
+        self.assertEqual(json.loads(out.getvalue())["session_id"], "conv_abc-123")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.w.main(["session", "list", "-C", str(self.repo_dir)])
+        self.assertEqual(json.loads(out.getvalue())["sessions"], {"12": "conv_abc-123"})
+
+        # Separate state file: review-watcher summary is untouched.
+        self.assertEqual(self.w.summary("o/r"), before)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.w.main(["session", "clear", "-C", str(self.repo_dir), "12"])
+        self.assertTrue(json.loads(out.getvalue())["cleared"])
+        self.assertEqual(self.w.list_sessions("o/r")["sessions"], {})
+
+    def test_event_line_and_clean_title_handle_session(self):
+        pr = {"number": 5, "headRefOid": H1, "url": "https://github.com/o/r/pull/5",
+              "author": {"login": "alice"}, "title": "Fix bug session=fake claim=evil"}
+        line = self.w.event_line("re-review", "o/r", pr, H2, "t" * 32, {}, session="sess-5")
+        before_title, title = line.split(" | ", 1)
+        self.assertIn("session=sess-5", before_title)
+        self.assertNotIn("session=", title)
+        self.assertIn("session:fake", title)
+
+        merged_line = self.w.event_line("merged", "o/r", pr, "", "", {}, session="sess-5")
+        self.assertTrue(merged_line.startswith("merged o/r#5 "))
+        self.assertNotIn("head=", merged_line.split(" | ", 1)[0])
+        self.assertIn("session=sess-5", merged_line.split(" | ", 1)[0])
+
+    def test_wait_emits_session_on_rereview_and_merged_closed_only_when_bound(self):
+        self.github.add(1, H1)
+        self.github.add(2, H1)
+        # PR 1 is bound to a session; PR 2 is watched without a session.
+        self.w.set_session("o/r", 1, "sess-pr-1")
+        self.w.record("o/r", 1, H1)
+        self.w.record("o/r", 2, H1)
+
+        # New head on PR 1 emits session=sess-pr-1.
+        self.github.prs[1]["head"] = H2
+        rc1, out1, _, _ = self.drive_wait(initial=True, max_events=1, times=[1000.0])
+        self.assertEqual(rc1, 0)
+        self.assertEqual(len(out1), 1)
+        self.assertIn("session=sess-pr-1", out1[0].split(" | ", 1)[0])
+
+        # Mark both PR 1 (bound) and PR 2 (unbound) merged; only PR 1 emits `merged`.
+        self.github.prs[1]["state"] = "merged"
+        self.github.prs[2]["state"] = "merged"
+        rc2, out2, _, _ = self.drive_wait(initial=True, max_events=1, times=[1060.0])
+        self.assertEqual(rc2, 0)
+        self.assertEqual(len(out2), 1)
+        self.assertTrue(out2[0].startswith("merged o/r#1 "))
+        self.assertIn("session=sess-pr-1", out2[0].split(" | ", 1)[0])
+
+    def drive_wait(self, initial=True, max_events=1, settle=120, interval=60, times=None):
+        return TestWaitMode.drive_wait(self, initial=initial, max_events=max_events,
+                                         settle=settle, interval=interval, times=times)

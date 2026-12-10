@@ -27,7 +27,7 @@ LIMITS = {
 	# Command descriptions are listed alongside skills in Claude Code and Cursor,
 	# so they are always-loaded context on the same terms as skill metadata.
 	"command_description_bytes": 0,
-	"review_dispatch_bytes": 2_200,
+	"review_dispatch_bytes": 2_400,
 	# Deferred, but every review reads it: the reviewer worker's brief names it.
 	"review_procedure_bytes": 23_600,
 	# Deferred and conditional: read only before staging a blocking finding, and
@@ -36,12 +36,12 @@ LIMITS = {
 	"review_learnings_bytes": 2_200,
 	# Read by the parent once a review is staged, to show it and ask; and by a
 	# watcher's follow-up round, or a reviewer judging pushback on a thread.
-	"review_submit_bytes": 5_450,
+	"review_submit_bytes": 6_800,
 	"review_followup_bytes": 3_900,
 	# Read when a pass marks its PR watched, a lens runs, a check is proposed or
 	# run, or the cross-model lens is considered.
 	"review_watch_bytes": 1_360,
-	"review_lenses_bytes": 5_300,
+	"review_lenses_bytes": 5_700,
 	"review_execution_bytes": 2_500,
 	"review_cross_model_bytes": 4_200,
 	# Claude-only skill bodies, one budget each; a new skill there needs one.
@@ -52,7 +52,7 @@ LIMITS = {
 	"review_blacklist_skill_body_bytes": 1_300,
 	"review_usage_skill_body_bytes": 4_000,
 	"review_usage_sources_reference_bytes": 5_100,
-	"watch_review_skill_body_bytes": 10_200,
+	"watch_review_skill_body_bytes": 12_800,
 }
 
 # Portable skills whose bodies load when the skill is invoked.

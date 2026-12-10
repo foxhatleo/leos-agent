@@ -6,30 +6,45 @@ answer for that PR.
 
 ## Show it
 
-One block per PR:
+Always output the full block below (including author, rundown, and clickable
+PR URL) in visible text BEFORE calling `AskUserQuestion` / `ask_question`. One
+block per PR:
 
 ```
 ## Alice Chen [ABC-123] Fix pagination for empty pages
 Round #2: New commit
-owner/repo#N at 1a2b3c4; two commits since round 1 fix the page size and add tests.
+[owner/repo#N](https://github.com/owner/repo/pull/N) at `1a2b3c4` (+42/-18, 4 files)
+
+**Rundown:**
+- Fixes off-by-one page slicing when `total % size == 0` in the pagination helper.
+- Adds empty-page boundary tests in `api/page.test.ts`.
+- Since round 1: two commits fix the page size calculation and add tests.
+- Verified: traced callers in `api/` via worktree; CI unit tests green.
 
 | Where | Severity | Comment |
 |---|---|---|
 | `api/page.ts:48` | major | The last page is dropped when total % size == 0. |
 
+**Worth a human look (not staged):** None.
 **Others:** Copilot's null deref at `api/page.ts:12` can't happen (guarded at :9).
 **CI:** e2e failed, flaky and unrelated.
 **Plan:** submit COMMENT "One edge case left on the last page."; resolve your thread on :30 (fixed).
 ```
 
-- Heading: the PR author's display name, else login (`gh pr view N -R OWNER/REPO --json author`),
+- Heading: the PR author's display name, else login (`ghreview.py snapshot`
+  and the report's `Author:` both provide `author`, `title`, `url`, and size),
   then the report's ticket key in brackets, else `owner/repo#N`, then the PR title.
 - Round: `round` from `start` or `watch` (`reference/watch.md`), and the label for
   `round_kind`: initial `Initial review`, commit `New commit`, comment `Comment response`,
   commit+comment `New commit + Comment response`, merge-only `New commit (base merge only)`.
-- Then context (`owner/repo#N at <short SHA>`, what changed since the last round), findings, what others
-  said (bots, tools, people; verified or not), CI notes, `Exercise:` if any,
-  and the plan.
+- URL + scope line: clickable `[owner/repo#N](<url>)` at `<short SHA>` with `(+X/-Y, Z files)`.
+- **Rundown**: 2-4 bullets on Round 1 (what it changes, why, key areas touched,
+  what was verified); on Round 2+ a 1-line PR reminder plus what changed since
+  the last round; on `re-approve` a 1-line PR reminder.
+- Findings, **Worth a human look (not staged)** (medium-confidence 60-79 items,
+  notable `filtered` items, and coverage caveats like no worktree, failed lens,
+  or unread ticket), what others said (bots, tools, people; verified or not), CI
+  notes, `Exercise:` if any, and the plan.
 
 ## Ask
 
@@ -44,8 +59,12 @@ python3 "<plugin-root>/scripts/ghreview.py" snapshot -R OWNER/REPO -n N --commit
 In a watch, the claim was `await`ed when the reviewer's report joined the
 sign-off queue (watch-review's skill), not at its turn.
 
-Ask about one PR per call: a blocking AskUserQuestion, header `#N` (12
-characters at most); without the tool, ask in plain text and wait. Options:
+Ask about one PR per call: a blocking `AskUserQuestion` / `ask_question`,
+header `#N` (12 characters at most where supported); without the tool, ask in
+plain text and wait. Make the question text self-contained so the modal always
+identifies whose PR it is and what is planned:
+`"<Author> (@<login>) - owner/repo#N: <short title> | <Verdict/Plan>. How would you like to proceed?"`
+Options:
 "Do the plan (Recommended)", one or two real alternatives (such as "Submit as
 COMMENT" or "Approve without the nits"), "Run checks first" only when the
 report has `Exercise:` and the PR is not a fork, and "Leave pending". Anything
