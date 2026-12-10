@@ -20,11 +20,12 @@ round to show. That overrides the author blacklist below.
 Inside a watch (`watch-review` runs in this session), dispatch a fresh-context
 reviewer (`leo-reviewer` on Claude Code, `self` on Antigravity); never review
 in the main thread. Outside a watch, a brief read-only preflight may size the
-PR: a small change may be reviewed locally by following `reference/procedure.md`;
-otherwise delegate with fresh context (Codex: `fork_turns="none"`, passing a
-capable model when the host dispatch tool offers `model`, especially for a
-consequential PR: auth, security, data migration, money, or when the user says
-so). Do not preload the procedure or diff here.
+PR: only a trivial change (<= 30 changed lines across 1-2 files, or docs-only <= 100 lines)
+may be reviewed locally via `reference/procedure.md`; otherwise delegate with
+fresh context (Codex: `fork_turns="none"`, passing a capable model when the host
+dispatch tool offers `model`, especially for a consequential PR: auth, security,
+data migration, money, or when the user says so). Do not preload the procedure
+or diff here.
 
 Brief: PR number, OWNER/REPO, repository directory, focus hints, absolute
 plugin root, `<plugin-root>/skills/review-pr/reference/procedure.md`, `round`

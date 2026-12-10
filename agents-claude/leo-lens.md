@@ -2,7 +2,7 @@
 name: leo-lens
 description: Bounded read-only lens for review-pr reviews.
 tools: Read, Grep, Glob, Bash
-model: inherit
+model: sonnet
 maxTurns: 60
 disallowedTools: Agent, Edit, Write
 ---

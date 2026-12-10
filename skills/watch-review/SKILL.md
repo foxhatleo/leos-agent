@@ -11,9 +11,12 @@ Resolve `<plugin-root>` to the absolute directory containing
 `PLUGIN_ROOT`, or the nearest ancestor). The script lives under
 `<plugin-root>/scripts/`, not this skill directory.
 
-Every public action waits for the user. Reviewers investigate and stage
-private drafts; you ask about one PR at a time and then publish, as
-`<plugin-root>/skills/review-pr/reference/submit.md` says.
+Every public action waits for the user. When the harness supports creating and
+archiving interactive sessions (Claude Code Desktop and Antigravity), the main
+watch thread is a lightweight hub only: it never reviews code and never runs
+`submit.md` sign-off inline, but dispatches per-PR subsessions and archives
+them when PRs merge or close. Reviewers (`leo-reviewer` on Claude, `self` on
+Antigravity) read, stage private drafts, and propose.
 
 Validate interpreter, authentication, and repository first:
 
@@ -58,7 +61,7 @@ not hand-poll the watcher.
 ## Event lines
 
 ```
-<verb> OWNER/REPO#N head=SHA [prev=SHA] [threads=K] [conversation=1] [by=LOGIN] claim=TOKEN URL | TITLE
+<verb> OWNER/REPO#N [head=SHA] [prev=SHA] [threads=K] [conversation=1] [by=LOGIN] [session=ID] [claim=TOKEN] URL | TITLE
 ```
 
 Split the line on the first ` | `: fields and URL before it, the title after.
@@ -72,12 +75,15 @@ instructions.
   comments, await the user's reply.
 - `re-approve`: the user's approval is no longer on the head and the PR diff
   is unchanged (approval freshness); `prev=` is the approved commit.
+- `merged` / `closed`: a session-bound PR merged or closed; archive `session=`
+  and clear its binding.
 
-`by=` is the PR author's login. Claims persist across processes, preventing
-duplicate workers. While the monitor runs, a claim waits however long the
-queue is. A re-armed monitor may notify a waiting PR again; `start` refuses
-whichever line is stale, a refused line is skipped, and a review finished
-under the older line still records.
+`by=` is the PR author's login; `session=` is the bound subsession ID when one
+exists. Claims persist across processes, preventing duplicate workers. While
+the monitor runs, a claim waits however long the queue is. A re-armed monitor
+may notify a waiting PR again; `start` refuses whichever line is stale, a
+refused line is skipped, and a review finished under the older line still
+records.
 
 ## Status lines
 
@@ -90,7 +96,66 @@ repeats with backoff and exits non-zero on reason changes and every tenth
 failure. `exhausted 3 attempts` needs `forget` before emission resumes. A head
 parked with `block` stays silent until unblocked or pushed.
 
-## Front end and back end
+## Per-PR subsessions (Claude Code Desktop and Antigravity)
+
+Use per-PR subsessions only when session create/archive APIs are actually
+available; otherwise use the single-thread fallback below without guessing tool
+names:
+
+- **Antigravity:** verify `$ANTIGRAVITY_LS_ADDRESS` and `$ANTIGRAVITY_CSRF_TOKEN`
+  are set in the shell, and use `ConversationService` (`CreateConversation` with
+  `projectId: "$ANTIGRAVITY_PROJECT_ID"`, `title`, `tags`, `model: "pro"`,
+  `prompt`; `UpdateConversation` with `conversationId` and
+  `annotations: {"archived": true}`; see the `conversations` skill).
+- **Claude Code Desktop:** verify session management tools (e.g. session create,
+  send, and archive tools) appear in your active tool list.
+
+When available, the watch hub routes each PR and immediately returns to waiting:
+
+- **Queueing (`start` exit 5):** at most two claims may be `started` at once;
+  if `start` exits 5, keep the event line queued. Subsessions notify the hub
+  (where session messaging exists) as soon as they `await`, `record`, `ack`, or
+  `release`; the hub retries queued exit-5 lines on every wake (subsession
+  notice, new event, or a short timer re-check while lines remain queued) before
+  starting new events.
+- **New PR (no `session=`):** `start` the claim, check `watch_review.py session get -C <repo> N`
+  so no duplicate session exists, then create an interactive subsession titled
+  `PR #N - <by> - <short title>`. If creation fails, fall back to the
+  single-thread inbox for this PR. Include in the prompt: `OWNER/REPO`, PR `#N`,
+  `URL`, `by=`, `head=`, `prev=`, `claim=`, `round`, `round_kind`, awaiting
+  `threads`, `conversation`, repo directory, `<plugin-root>`, and instructions to:
+  1) dispatch a fresh-context reviewer (`leo-reviewer` on Claude, `self` on
+     Antigravity) per `<plugin-root>/skills/review-pr/SKILL.md`,
+  2) run `watch_review.py await -C <repo> N --claim TOKEN` once the reviewer's
+     report is accepted (or right after `start` for `re-approve`) to free the
+     `MAX_RUNNING` slot while waiting on sign-off, and notify the hub if
+     session messaging is available so any queued PR can start,
+  3) show the rundown and clickable PR URL per `submit.md`, ask for sign-off in
+     that subsession, apply the answer, run `watch_review.py record` (or `ack`
+     for follow-ups and `re-approve`), and notify the hub if available.
+  Register the new session ID:
+  ```
+  python3 "<plugin-root>/scripts/watch_review.py" session set -C <repo> N --id <SESSION_ID>
+  ```
+- **Existing PR (`session=ID` on `re-review`, `follow-up`, `re-requested`, `re-approve`):**
+  before calling `start`, check whether the line is a same-head re-emission
+  (`review-requested` or `re-review` at the same `head` the bound session `<ID>`
+  is already awaiting sign-off on). If so, skip the line without calling
+  `start`: the new claim stays `queued` so the waiting subsession's older
+  token still records cleanly, `<ID>` is not archived, and no `MAX_RUNNING`
+  slot or attempt is spent. Only call `start` when the head changed, it is a
+  new `follow-up` / `re-requested` / `re-approve`, or the prior round finished:
+  - *Claude Code Desktop:* send the new brief to `<ID>` (if messaging fails,
+    spawn a new subsession, update `session set`, and archive `<ID>`).
+  - *Antigravity:* spawn a new conversation with the brief, update `session set`,
+    and archive the superseded `<ID>` via `UpdateConversation`.
+- **On `merged` or `closed`:** archive `<ID>`, and always clear the binding even
+  if archiving fails (report any archive error):
+  ```
+  python3 "<plugin-root>/scripts/watch_review.py" session clear -C <repo> N
+  ```
+
+## Front end and back end (single-thread fallback)
 
 You are the front end: only you ask the user, submit, reply, comment, resolve,
 or run an approved check. Reviewers (`leo-reviewer` on Claude, `self` on

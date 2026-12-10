@@ -768,7 +768,13 @@ class FakeGitHub:
                 return self.author + "\n"
             if jq is None:
                 return json.dumps({"state": self.state, "merged": self.merged, "head": {"sha": self.head()},
-                                   "base": {"sha": self.base}})
+                                   "base": {"sha": self.base},
+                                   "title": getattr(self, "title", ""),
+                                   "html_url": getattr(self, "html_url", ""),
+                                   "user": {"login": self.author},
+                                   "changed_files": self.changed_files if self.changed_files is not None else len(self.files),
+                                   "additions": getattr(self, "additions", 0),
+                                   "deletions": getattr(self, "deletions", 0)})
             assert jq in (".head.sha", ".base.sha"), jq
             return (self.head() if jq == ".head.sha" else self.base) + "\n"
         match = re.fullmatch(r"/commits/([0-9a-f]{40})/check-runs", sub)
@@ -880,8 +886,10 @@ class FakeGitHub:
                       "pullRequestReview": {"id": "PRR_r", "state": r.get("review_state", "COMMENTED")}}
                       for r in t.get("replies", [])]}}
                  for t in self.threads]
-        return json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": {
-            "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}}})
+        return json.dumps({"data": {"repository": {"pullRequest": {
+            "author": {"login": self.author, "name": getattr(self, "author_name", "")},
+            "reviewThreads": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}}})
 
     STATES = {"APPROVE": "APPROVED", "COMMENT": "COMMENTED", "REQUEST_CHANGES": "CHANGES_REQUESTED"}
 
@@ -2540,12 +2548,31 @@ class TestSnapshotRecheck(GitHubCase):
         return json.loads(out)
 
     def test_the_snapshot_records_what_a_plan_rests_on(self):
-        self.setup_pr()
+        fake = self.setup_pr()
+        fake.title = "Fix pagination"
+        fake.html_url = "https://github.com/Owner/Repo/pull/1"
+        fake.author = "alice"
+        fake.author_name = "Alice Chen"
+        fake.additions = 12
+        fake.deletions = 4
         snap, _ = self.snapshot()
         self.assertEqual((snap["state"], snap["head"], snap["draft"], snap["latest_conversation"]),
                          ("open", self.H1, None, 40))
+        self.assertEqual(snap["title"], "Fix pagination")
+        self.assertEqual(snap["url"], "https://github.com/Owner/Repo/pull/1")
+        self.assertEqual(snap["author"], {"login": "alice", "name": "Alice Chen"})
+        self.assertEqual((snap["changed_files"], snap["additions"], snap["deletions"]), (1, 12, 4))
         self.assertEqual(snap["my_reviews"], [{"id": 7, "state": "COMMENTED", "commit": self.H1}])
         self.assertEqual(snap["threads"], {"PRRT_mine": 556, "PRRT_joined": 601})
+
+    def test_recheck_accepts_legacy_snapshot_without_metadata(self):
+        self.setup_pr()
+        snap, path = self.snapshot()
+        for key in ("title", "url", "author", "changed_files", "additions", "deletions"):
+            snap.pop(key, None)
+        path.write_text(json.dumps(snap))
+        result = self.recheck(path)
+        self.assertTrue(result["valid"]["submit"])
 
     def test_nothing_changed_leaves_everything_valid(self):
         self.setup_pr()
@@ -2713,21 +2740,41 @@ class TestMapFanOut(GitHubCase):
 
     def test_a_small_change_in_an_ordinary_file_needs_no_separate_lenses(self):
         self.assertEqual(self.fan_out([text_file("src/util.py", "@@ -1,1 +1,2 @@\n ctx\n+one")]),
-                         {"changed_lines": 1, "risky": [], "recommended": False})
+                         {"changed_lines": 1, "changed_files": 1, "risky": [], "recommended": False})
 
     def test_size_counts_only_non_generated_files(self):
-        big = "@@ -1,1 +1,161 @@\n ctx\n" + "".join("+l%d\n" % i for i in range(160))
+        big = "@@ -1,1 +1,91 @@\n ctx\n" + "".join("+l%d\n" % i for i in range(90))
         self.assertTrue(self.fan_out([text_file("src/util.py", big)])["recommended"])
         lock = text_file("package-lock.json", big)
-        self.assertEqual(self.fan_out([lock], head=self.H2), {"changed_lines": 0, "risky": [], "recommended": False})
+        self.assertEqual(self.fan_out([lock], head=self.H2),
+                         {"changed_lines": 0, "changed_files": 0, "risky": [], "recommended": False})
+
+    def test_four_ordinary_files_recommend_fan_out_regardless_of_line_count(self):
+        files = [text_file(f"src/mod_{i}.py", "@@ -1,1 +1,2 @@\n ctx\n+one") for i in range(4)]
+        result = self.fan_out(files)
+        self.assertEqual(result["changed_files"], 4)
+        self.assertTrue(result["recommended"])
 
     def test_a_risky_area_recommends_fan_out_whatever_the_size(self):
         files = [text_file(p, "@@ -1,1 +1,2 @@\n ctx\n+one") for p in
                  ("src/auth/session.py", "billing/invoice.ts", "db/migrations/001.sql",
-                  ".github/workflows/ci.yml", "lib/crypto.go")]
+                  ".github/workflows/ci.yml", "lib/crypto.go", "src/worker_queue.py", "src/api/webhook.ts")]
         result = self.fan_out(files)
-        self.assertEqual(result["risky"], ["auth", "money", "migration", "infra", "secrets"])
+        self.assertEqual(result["risky"],
+                         ["auth", "money", "migration", "infra", "secrets", "concurrency", "api"])
         self.assertTrue(result["recommended"])
+
+    def test_segment_anchored_risky_patterns_avoid_substring_false_positives(self):
+        files = [text_file(p, "@@ -1,1 +1,2 @@\n ctx\n+one") for p in
+                 ("src/CodeBlock.tsx", "src/clock.ts", "src/asyncHelpers.ts",
+                  "docs/statement.md", "src/useState.ts", "src/router.tsx", "Cargo.lock")]
+        # Test in small batches (< 4 files each) so file count does not trigger fan-out.
+        first = self.fan_out(files[:3], head=self.H1)
+        second = self.fan_out(files[3:6], head=self.H2)
+        third = self.fan_out(files[6:], head=self.H1)
+        self.assertEqual((first["risky"], first["recommended"]), ([], False))
+        self.assertEqual((second["risky"], second["recommended"]), ([], False))
+        self.assertEqual((third["risky"], third["recommended"]), ([], False))
 
 
 class TestLearningsListBounds(GitHubCase):

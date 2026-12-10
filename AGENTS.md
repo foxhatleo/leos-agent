@@ -32,7 +32,7 @@ The repo root *is* the plugin. Seven manifests sit side by side over one tree:
 | `scripts/` | Stdlib-only Python helpers (Python 3.9 floor): PR review (`ghreview.py`, `review_worktree.py`, `review_learnings.py`, `review_peer.py`), watcher (`watch_review.py`), handoff (`handoff.py`), usage diagnostics (`usage_scan.py`, `usage_bundle.py`, `accounting.py`, `pricing.py`, `settings_probe.py`), OpenCode installer + v12 cleanup (`leo-install.py`, `opencode_skills.py`, `opencode_skills_render.py`, `opencode_version.py`, `install_transaction.py`, `jsonc_edit.py`), `attach-pr` resolver (`resolve_attach_target.py`), release/gates (`check.py`, `measure_context.py`, `bump.py`, `publish-npm.py`, `tag-release.py`). |
 | `legacy/v12/` | Verbatim frozen `v12.2026120600.0` installer snapshot used solely by `--cleanup-v12` to remove owned v12 artifacts safely. Do not edit; scheduled for removal in v14. |
 | `tests/` | `unittest` suites plus `tests/js/opencode2.test.js` for Node 22. |
-| `~/.leos-agent-local` | Per-machine state (`handoffs/`, `reviews/`, `review-learnings/`, `review-watcher.json`, `review-watcher-wait.json`, `review-blacklist.json`, `model-prices.*`, `install-backups/`, `worktrees/`). Never inside a versioned plugin cache. |
+| `~/.leos-agent-local` | Per-machine state (`handoffs/`, `reviews/`, `review-learnings/`, `review-watcher.json`, `review-watcher-wait.json`, `review-watcher-sessions.json`, `review-blacklist.json`, `model-prices.*`, `install-backups/`, `worktrees/`). Never inside a versioned plugin cache. |
 
 ## Gates and when to run them
 
@@ -175,9 +175,11 @@ Preserve these contracts when changing them, `scripts/ghreview.py`,
 - **Frozen `legacy/v12/`:** Keep `legacy/v12/` untouched through v13 so
   `--cleanup-v12` can safely uninstall v12 artifacts using original receipts;
   delete `legacy/v12/` in v14.
-- **`watch-review` modes:** Leo explicitly chose to add `watch_review.py wait` so
-  Antigravity gets a single-thread zero-idle-token inbox via reactive background
-  `run_command` alongside Claude Code's streaming `Monitor`, and moved both
+- **`watch-review` modes:** Leo chose `watch_review.py wait` for Antigravity's
+  zero-idle-token reactive background `run_command` alongside Claude Code's
+  streaming `Monitor`, with hub-and-subsession per-PR routing and auto-archive
+  on merge/close (`review-watcher-sessions.json`) where session create/archive
+  APIs are available, and single-thread fallback otherwise. Moved both
   `watch-review` and `review-blacklist` into portable `skills/`. Keep detached
   `claude -p` and Codex polling daemons out of scope.
 - **Skills are the invocation surface:** Do not restore duplicate command

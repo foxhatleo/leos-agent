@@ -2,7 +2,7 @@
 name: leo-reviewer
 description: PR reviewer; may delegate bounded specialist lenses under review-pr.
 tools: Read, Grep, Glob, Bash, Agent
-model: sonnet
+model: opus
 maxTurns: 150
 ---
 
