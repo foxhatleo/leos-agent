@@ -36,7 +36,7 @@ LIMITS = {
 	"review_learnings_bytes": 2_200,
 	# Read by the parent once a review is staged, to show it and ask; and by a
 	# watcher's follow-up round, or a reviewer judging pushback on a thread.
-	"review_submit_bytes": 6_800,
+	"review_submit_bytes": 8_000,
 	"review_followup_bytes": 3_900,
 	# Read when a pass marks its PR watched, a lens runs, a check is proposed or
 	# run, or the cross-model lens is considered.
@@ -52,7 +52,7 @@ LIMITS = {
 	"review_blacklist_skill_body_bytes": 1_300,
 	"review_usage_skill_body_bytes": 4_000,
 	"review_usage_sources_reference_bytes": 5_100,
-	"watch_review_skill_body_bytes": 14_400,
+	"watch_review_skill_body_bytes": 11_200,
 }
 
 # Portable skills whose bodies load when the skill is invoked.

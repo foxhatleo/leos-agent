@@ -6,19 +6,20 @@ answer for that PR.
 
 ## Show it
 
-Always output the full block below (including author, rundown, and clickable
-PR URL) in visible text BEFORE calling `AskUserQuestion` / `ask_question`. One
-block per PR:
+Always output the full block below (including `---`, author, rundown, and
+clickable PR URL) in visible text BEFORE calling `AskUserQuestion` /
+`ask_question`. One block per PR (in a watch, prepend the watch banner right
+under `---` per `watch-review`'s skill):
 
 ```
-## Alice Chen [ABC-123] Fix pagination for empty pages
-Round #2: New commit
-[owner/repo#N](https://github.com/owner/repo/pull/N) at `1a2b3c4` (+42/-18, 4 files)
+---
+## Alice Chen (@alice) | [ABC-123] Fix pagination for empty pages
+[owner/repo#N](https://github.com/owner/repo/pull/N) at `1a2b3c4` (+42/-18, 4 files) | Round #2: New commit
 
 **Rundown:**
-- Fixes off-by-one page slicing when `total % size == 0` in the pagination helper.
-- Adds empty-page boundary tests in `api/page.test.ts`.
-- Since round 1: two commits fix the page size calculation and add tests.
+- Purpose: fixes off-by-one page slicing when `total % size == 0` in the pagination helper and adds boundary tests.
+- Prior round: Round 1 was COMMENT with 1 major finding on empty-page slicing and 1 thread at `:30`.
+- Since round 1: two commits fix the page size calculation and add tests in `api/page.test.ts`.
 - Verified: traced callers in `api/` via worktree; CI unit tests green.
 
 | Where | Severity | Comment |
@@ -30,16 +31,25 @@ Round #2: New commit
 **Plan:** submit COMMENT "One edge case left on the last page."; resolve your thread on :30 (fixed).
 ```
 
-- Heading: the PR author's display name, else login (`ghreview.py snapshot`
-  and the report's `Author:` both provide `author`, `title`, `url`, and size),
-  then the report's ticket key in brackets, else `owner/repo#N`, then the PR title.
-- Round: `round` from `start` or `watch` (`reference/watch.md`), and the label for
-  `round_kind`: initial `Initial review`, commit `New commit`, comment `Comment response`,
-  commit+comment `New commit + Comment response`, merge-only `New commit (base merge only)`.
-- URL + scope line: clickable `[owner/repo#N](<url>)` at `<short SHA>` with `(+X/-Y, Z files)`.
-- **Rundown**: 2-4 bullets on Round 1 (what it changes, why, key areas touched,
-  what was verified); on Round 2+ a 1-line PR reminder plus what changed since
-  the last round; on `re-approve` a 1-line PR reminder.
+- Delimiter: start every PR block with `---` (and the watch banner below it when
+  in a watch).
+- Heading: the PR author's display name and `@login` (`ghreview.py snapshot`
+  and the report's `Author:` both provide `author`, `title`, `url`, and size);
+  when there is no display name, show `@login` alone (never `login (@login)`).
+  Then the report's ticket key in brackets (else `owner/repo#N`), then the full
+  PR title.
+- URL + scope + round line: clickable `[owner/repo#N](<url>)` at `<short SHA>`
+  (`+X/-Y, Z files`) followed by `Round #K: <label>` (`initial` `Initial review`,
+  `commit` `New commit`, `comment` `Comment response`, `commit+comment`
+  `New commit + Comment response`, `merge-only` `New commit (base merge only)`).
+- **Rundown**: never assume the user remembers an earlier round in the thread:
+  - Round 1: 2-4 bullets (what it changes, why, key areas touched, what was verified).
+  - Round 2+: Bullet 1 reminds what the PR does overall; Bullet 2 states the
+    prior round using `snapshot`'s `my_reviews` and `watch_review.py state`
+    (write `Prior round: not on record.` if neither has it; never invent it);
+    Bullet 3+ covers what changed since then and what was verified.
+  - `re-approve`: `---`, heading, clickable URL, 1-sentence reminder of what
+    the PR does, and why re-approval is needed.
 - Findings, **Worth a human look (not staged)** (include only when any exist:
   medium-confidence 60-79 items, notable `filtered` items, and coverage caveats
   like no worktree, failed lens, or unread ticket), what others said (bots,
@@ -59,10 +69,11 @@ In a watch, the claim was `await`ed when the reviewer's report joined the
 sign-off queue (watch-review's skill), not at its turn.
 
 Ask about one PR per call: a blocking `AskUserQuestion` / `ask_question`,
-header `#N` (12 characters at most where supported); without the tool, ask in
-plain text and wait. Make the question text self-contained so the modal always
-identifies whose PR it is and what is planned:
-`"<Author> (@<login>) - owner/repo#N: <short title> | <Verdict/Plan>. How would you like to proceed?"`
+header `#N RK` (e.g. `#1234 R2`, 12 characters at most where supported; fall back
+to `#N` if longer); without the tool, ask in plain text and wait. Make the
+question text self-contained so the modal always identifies whose PR it is,
+which round, and what is planned (use `@<login>` alone when no display name):
+`"<Author> (@<login>) | owner/repo#N (Round #K): <title> | <Verdict/Plan>. How would you like to proceed?"`
 Options:
 "Do the plan (Recommended)", one or two real alternatives (such as "Submit as
 COMMENT" or "Approve without the nits"), "Run checks first" only when the
@@ -92,7 +103,11 @@ The answer can come long after the question: proceed only where safe.
    line, "Since you were asked: ...", and skip what it overtook.
 5. Outside a watch, remove the review worktree:
    `python3 "<plugin-root>/scripts/review_worktree.py" remove -R OWNER/REPO -n N --all-heads`.
-6. Then the next PR.
+6. Report what was posted (with the review URL) in a 1-line closure naming the
+   PR and author: `Done with owner/repo#N (<Author>): <action> - <review URL>.`
+   (In a watch, append the next-PR or queue-empty look-ahead per
+   `watch-review`.) Never call a pending review submitted. Then move to the
+   next PR.
 
 "Run checks first": run each proposed command through
 `review_worktree.py run ... --approved "<their words>" -- CMD...` as
@@ -100,8 +115,8 @@ The answer can come long after the question: proceed only where safe.
 judge, then show the updated block and ask again.
 
 "Leave pending" runs only `ghreview.py leave-pending -R OWNER/REPO -n N`, so
-a later pass asks before replacing the draft. Report what was posted, with the
-review URL, and never call a pending review submitted.
+a later pass asks before replacing the draft, then prints step 6's 1-line
+closure.
 
 ## Approvals
 

@@ -1,6 +1,6 @@
 # leos-agent
 
-Portable GitHub PR review, per-PR review watching, session handoffs,
+Portable GitHub PR review, single-thread review watching, session handoffs,
 and local usage diagnostics across **Antigravity, Claude Code, Codex, Cursor,
 OpenCode, Hermes, and Pi**.
 
@@ -27,7 +27,7 @@ covers OpenCode setup, v12 cleanup, and per-harness capability differences.
 | Skill | Availability | Purpose |
 |---|---|---|
 | `review-pr` | All 7 harnesses | Review a GitHub PR at a pinned full head SHA and stage pending comments/replies. |
-| `watch-review` | All 7 (zero-idle-token hub on Claude Code & Antigravity) | Watch GitHub review requests and followed PRs without idle LLM spend, routing each PR to its own subsession (or single-thread fallback) and archiving on merge/close. |
+| `watch-review` | All 7 (zero-idle-token inbox on Claude Code & Antigravity) | Watch GitHub review requests and followed PRs in one inbox thread without idle LLM spend, with clear context-switch banners and recaps per PR. |
 | `review-blacklist` | All 7 harnesses | Show or edit the global list of authors whose PRs `watch-review` skips unless `/review-pr` watched them. |
 | `handoff` | All 7 harnesses | Write a concise cross-harness session handoff under `~/.leos-agent-local/handoffs/`. |
 | `handon` | All 7 harnesses | Resume from a saved handoff after verifying cwd/branch/HEAD drift. |
@@ -60,29 +60,27 @@ covers OpenCode setup, v12 cleanup, and per-harness capability differences.
 - Supports an optional cross-model lens (`review_peer.py`, off by default),
   disclosing when the pinned diff goes to a second provider CLI.
 
-### Review watcher (`watch-review`)
+### Single-thread review watcher (`watch-review`)
 
 `scripts/watch_review.py` runs GitHub discovery in pure Python (one GraphQL
 search plus one batched query for followed PRs, zero model tokens while idle)
 and manages cross-process claims, 120s settle windows, 3-attempt retry bounds,
 base-merge `ready-to-merge` carry or `re-approve` (when approval freshness is
-strict), follow-up replies, author blacklisting, per-PR session bindings
-(`watch_review.py session`), `merged`/`closed` lifecycle events, and head
-parking (`block`):
+strict), follow-up replies, author blacklisting, and head parking (`block`).
+When multiple PRs interleave, `watch-review` presents one PR at a time with
+hard `---` delimiters, context-switch banners (author, title, round, queue
+position), and self-contained rundowns:
 
 - **Claude Code:** Uses Claude's `Monitor` tool streaming stdout from
-  `watch_review.py monitor -C <repo> --interval 60`. Where Desktop session
-  tools are available, the watch thread acts as a hub routing each PR to its
-  own subsession and archiving it on merge/close; otherwise it uses a
-  single-thread inbox.
+  `watch_review.py monitor -C <repo> --interval 60`.
 - **Antigravity:** Uses a non-daemon background `run_command` running
   `watch_review.py wait -C <repo> --interval 60 --initial` (omitting `--initial`
-  on re-arms). Idle polling spends 0 tokens; when `ConversationService` is
-  available, the watch hub spawns per-PR conversations and archives them on
-  merge/close (otherwise it runs in one dedicated PR-inbox thread). Note: the
-  background task keeps the watch hub thread showing as active while waiting,
-  and an Antigravity server restart stops background tasks (the skill re-arms
-  on any restart notice).
+  on re-arms) in one dedicated PR-inbox thread. Idle polling spends 0 tokens;
+  when an eligible event arrives, `wait` exits `0` to wake that same thread,
+  which runs the review/follow-up handler, asks before any public submission,
+  and re-arms `wait`. Note: the background task keeps the inbox thread showing
+  as active while waiting, and an Antigravity server restart stops background
+  tasks (the skill re-arms on any restart notice).
 - **Other harnesses:** `state`, `forget`, `unblock`, `blacklist`, `config`, and
   one-shot `wait` work everywhere; zero-idle-token in-session watching requires
   Claude Code or Antigravity.
